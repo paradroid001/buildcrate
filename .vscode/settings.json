@@ -1,0 +1,10 @@
+{
+    "cmake.sourceDirectory": "/workspaces/buildcrate/example",
+    "python-envs.pythonProjects": [
+        {
+            "path": "buildctrl",
+            "envManager": "ms-python.python:venv",
+            "packageManager": "ms-python.python:pip"
+        }
+    ]
+}

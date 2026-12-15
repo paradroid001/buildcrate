@@ -89,13 +89,16 @@ RUN useradd -u 1000 -g ${BUILD_USER} -ms /bin/bash ${BUILD_USER} && \
     echo "${BUILD_USER}:${BUILD_USER_PWD}" | chpasswd && \
     usermod -aG sudo ${BUILD_USER}
 
-RUN mkdir -p /projects && chown -R ${BUILD_USER}:${BUILD_USER} /projects
+RUN mkdir -p /projects /crates /source && chown -R ${BUILD_USER}:${BUILD_USER} /projects /crates /source
 ENV BUILDCTRL_FASTAPI_MODE=dev \
-    BUILDCRATE_PROJECTS_ROOT=/projects
+    BUILDCRATE_PROJECTS_ROOT=/projects \
+    BUILDCRATE_SOURCE_ROOT=/source \
+    CRATES_ROOT=/crates
 
 
 # Copy and install dependencies first to leverage Docker layer caching
 COPY --chown=${BUILD_USER}:${BUILD_USER} ./buildctrl/ /buildctrl/
+COPY --chmod=755 ./docker/entrypoint.sh /usr/local/bin/buildcrate-entrypoint
 RUN pip install --no-cache-dir --upgrade -r /buildctrl/requirements.txt
 
 USER ${BUILD_USER}
@@ -128,5 +131,6 @@ RUN wget https://www.doxygen.nl/files/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.g
 ENV PATH="/home/${BUILD_USER}/doxygen/bin:$PATH"
 
 EXPOSE 8000
+ENTRYPOINT ["/usr/local/bin/buildcrate-entrypoint"]
 # The devcontainer selects dev mode to enable hot reload.
-CMD ["sh", "-c", "if [ \"${BUILDCTRL_FASTAPI_MODE:-run}\" = dev ]; then exec fastapi dev /buildctrl/main.py --reload-dir /buildctrl --port 8000; else exec fastapi run /buildctrl/main.py --port 8000; fi"]
+CMD ["sh", "-c", "if [ \"${BUILDCTRL_FASTAPI_MODE:-run}\" = dev ]; then exec fastapi dev /buildctrl/main.py --reload-dir /buildctrl --host 0.0.0.0 --port 8000; else exec fastapi run /buildctrl/main.py --port 8000; fi"]

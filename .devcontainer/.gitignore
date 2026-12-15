@@ -1,1 +1,4 @@
 .external-mount
+.crates-mount
+buildcrate.compose.json
+buildcrate.compose.json.tmp

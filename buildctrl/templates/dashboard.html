@@ -28,6 +28,8 @@
     .project-link { color: var(--accent); font-size: 1.1rem; text-decoration: none; }
     .project-link:hover { text-decoration: underline; }
     .create-project { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; margin: 1rem 0; }
+    .mount-list { list-style: none; margin: .75rem 0 0; padding: 0; }
+    .mount-list li { display: flex; justify-content: space-between; align-items: center; border-left-color: var(--accent-soft); }
     .create-project label { display: grid; gap: .25rem; }
     .source-picker { display: flex; align-items: end; gap: .35rem; }
     input { padding: .55rem; }
@@ -72,10 +74,34 @@
       <strong>{{ snapshot.hostname }}</strong>
       <span> / {{ snapshot.platform }} / {{ snapshot.architecture }}</span>
     </div>
+    <h2>Source mounts</h2>
+    <div class="system">
+      <p>Host paths are validated by the launcher. To apply changes, stop and relaunch the container; this creates a new container using the existing image. A Docker restart alone cannot change bind mounts.</p>
+      <form id="create-mount" class="create-project">
+        <label>Host directory
+          <input name="host" placeholder="/absolute/path/to/source" required>
+        </label>
+        <label>Name
+          <input name="name" pattern="[A-Za-z0-9_.-]+" placeholder="optional">
+        </label>
+        <button type="submit">Add mount</button>
+      </form>
+      <p id="mount-error" class="danger"></p>
+      <ul class="mount-list">
+        {% for mount in mounts %}
+        <li data-mount="{{ mount.name }}">
+          <span><code>{{ mount.host }}</code> &rarr; <code>{{ mount.target }}</code></span>
+          <button type="button" class="remove-mount danger">Remove</button>
+        </li>
+        {% else %}
+        <li>No additional source mounts configured.</li>
+        {% endfor %}
+      </ul>
+    </div>
     <h2>Projects</h2>
     <div class="system">
       Projects root: <code>{{ projects.projects_root }}</code><br>
-      Projects are stored under <code>.crates</code>. Each project's <code>src</code> links to its source directory; project state and build outputs live in <code>crate</code>.
+      Project links are stored under <code>/projects</code>. Each project has a <code>.crate</code> link to persistent state under <code>/crates</code> and a <code>src</code> link to a source directory under <code>/source</code>.
       <form id="create-project" class="create-project">
         <label>Name
           <input name="name" pattern="[A-Za-z0-9_-][A-Za-z0-9_.-]*" required>
@@ -159,6 +185,7 @@
   <script>
     document.querySelector("#refresh").addEventListener("click", () => window.location.reload());
     const projectError = document.querySelector("#project-error");
+    const mountError = document.querySelector("#mount-error");
     const sourceDirectory = document.querySelector("#source-directory");
     const directoryPicker = document.querySelector("#directory-picker");
     const directoryTitle = document.querySelector("#directory-title");
@@ -213,7 +240,7 @@
       directoryUp.disabled = true;
       document.querySelector("#directory-select").disabled = true;
       directoryPicker.showModal();
-      loadDirectory(input.value.trim() || "/projects");
+      loadDirectory(input.value.trim() || "/source");
     };
     document.querySelector("#pick-directory").addEventListener("click", () => {
       openDirectoryPicker(sourceDirectory, "Choose source directory");
@@ -238,6 +265,35 @@
       }
       return response;
     };
+    document.querySelector("#create-mount").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const data = new FormData(event.currentTarget);
+      try {
+        await requestJson("/api/mounts", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({
+            host: data.get("host").trim(),
+            name: data.get("name").trim() || null
+          })
+        });
+        window.location.reload();
+      } catch (error) {
+        mountError.textContent = `Could not add mount: ${error.message}`;
+      }
+    });
+    document.querySelectorAll(".remove-mount").forEach((button) => {
+      button.addEventListener("click", async () => {
+        const name = button.closest("[data-mount]").dataset.mount;
+        if (!window.confirm(`Remove mount "${name}"? Recreate the container after changing mounts.`)) return;
+        try {
+          await requestJson(`/api/mounts/${encodeURIComponent(name)}`, {method: "DELETE"});
+          window.location.reload();
+        } catch (error) {
+          mountError.textContent = `Could not remove mount: ${error.message}`;
+        }
+      });
+    });
     document.querySelector("#create-project").addEventListener("submit", async (event) => {
       event.preventDefault();
       const form = event.currentTarget;

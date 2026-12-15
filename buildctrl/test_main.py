@@ -13,6 +13,7 @@ from .projects import (
     _build_records,
     _build_records_lock,
     get_build_log,
+    get_crates_root,
     get_project_snapshot,
     start_project_build,
 )
@@ -22,6 +23,131 @@ from .tooling import get_tool_snapshot
 class BuildctrlEndpointsTests(TestCase):
     def setUp(self) -> None:
         self.client = TestClient(app)
+
+    def test_crates_root_creates_persistent_config(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            crates_root = Path(directory) / "crates"
+            with patch.dict(
+                os.environ,
+                {"CRATES_ROOT": str(crates_root)},
+            ):
+                resolved = get_crates_root()
+            config_path = crates_root / "buildcrate_config.json"
+
+            self.assertEqual(resolved, crates_root.resolve())
+            self.assertTrue(config_path.is_file())
+            self.assertEqual(
+                json.loads(config_path.read_text(encoding="utf-8")),
+                {"mounts": []},
+            )
+
+    def test_mount_api_preserves_host_paths_without_container_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for host in (
+                str(root / "host-only" / "gamedev"),
+                "sources/gamedev",
+                "~/devel/gamedev",
+            ):
+                with self.subTest(host=host), patch.dict(
+                    os.environ, {"CRATES_ROOT": str(root / "crates")}
+                ):
+                    response = self.client.post("/api/mounts", json={"host": host})
+                    self.assertEqual(response.status_code, 201, response.text)
+                    expected = {
+                        "host": host,
+                        "name": "gamedev",
+                        "target": "/source/gamedev",
+                    }
+                    self.assertEqual(response.json(), expected)
+                    self.assertEqual(
+                        self.client.get("/api/mounts").json(), [expected]
+                    )
+                    config = json.loads(
+                        (root / "crates" / "buildcrate_config.json").read_text()
+                    )
+                    self.assertEqual(
+                        config["mounts"], [{"host": host, "name": "gamedev"}]
+                    )
+                    duplicate = self.client.post(
+                        "/api/mounts", json={"host": host}
+                    )
+                    self.assertEqual(duplicate.status_code, 409)
+                    removed = self.client.delete("/api/mounts/gamedev")
+                    self.assertEqual(removed.status_code, 204)
+                    self.assertEqual(self.client.get("/api/mounts").json(), [])
+
+    def test_project_survives_container_recreation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            crates = root / "crates"
+            projects = root / "projects"
+            source = root / "source"
+            source.mkdir()
+            with patch.dict(os.environ, {
+                "CRATES_ROOT": str(crates),
+                "BUILDCRATE_PROJECTS_ROOT": str(projects),
+            }):
+                with TestClient(app) as client:
+                    response = client.post(
+                        "/api/projects",
+                        json={"name": "example", "source_directory": str(source)},
+                    )
+                    self.assertEqual(response.status_code, 201, response.text)
+                project = projects / "example"
+                (project / "src").unlink()
+                (project / ".crate").unlink()
+                project.rmdir()
+                with TestClient(app) as client:
+                    restored = client.get("/api/projects").json()["projects"]
+                    self.assertEqual([item["name"] for item in restored], ["example"])
+                    self.assertTrue(restored[0]["source_available"])
+                self.assertEqual((project / "src").resolve(), source)
+                self.assertEqual((project / ".crate").resolve(), crates / "example")
+
+    def test_application_restores_projects_with_missing_source_on_startup(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            crates = root / "crates"
+            projects = root / "projects"
+            source = root / "missing-source"
+            (crates / "example").mkdir(parents=True)
+            (crates / "buildcrate_config.json").write_text(json.dumps({
+                "mounts": [],
+                "projects": [{"name": "example", "source_directory": str(source)}],
+            }))
+            with patch.dict(os.environ, {
+                "CRATES_ROOT": str(crates),
+                "BUILDCRATE_PROJECTS_ROOT": str(projects),
+            }):
+                for _ in range(2):
+                    with TestClient(app) as client:
+                        project = client.get("/api/projects").json()["projects"][0]
+                        self.assertEqual(project["name"], "example")
+                        self.assertFalse(project["source_available"])
+                self.assertEqual((projects / "example" / "src").readlink(), source)
+                self.assertEqual((projects / "example" / ".crate").resolve(), crates / "example")
+
+    def test_application_does_not_overwrite_existing_project_files(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            crates = root / "crates"
+            project = root / "projects" / "example"
+            (crates / "example").mkdir(parents=True)
+            project.mkdir(parents=True)
+            existing = project / "src"
+            existing.write_text("keep")
+            (crates / "buildcrate_config.json").write_text(json.dumps({
+                "projects": [{"name": "example", "source_directory": "/source/example"}],
+            }))
+            with patch.dict(os.environ, {
+                "CRATES_ROOT": str(crates),
+                "BUILDCRATE_PROJECTS_ROOT": str(root / "projects"),
+            }):
+                with self.assertRaisesRegex(ValueError, "not a symlink"):
+                    with TestClient(app):
+                        pass
+            self.assertEqual(existing.read_text(), "keep")
 
     def test_api_returns_tool_snapshot(self) -> None:
         response = self.client.get("/api/")
@@ -454,15 +580,35 @@ class BuildctrlEndpointsTests(TestCase):
                         "source_directory": str(source),
                     },
                 )
-                project_root = root / ".crates" / "new-project"
+                project_root = root / "new-project"
+                storage_root = root / ".crates" / "new-project"
 
                 self.assertEqual(created.status_code, 201)
                 self.assertEqual(duplicate.status_code, 409)
                 self.assertTrue((project_root / "src").is_symlink())
                 self.assertEqual((project_root / "src").readlink(), source.resolve())
-                self.assertTrue((project_root / "crate").is_dir())
-                for name in ("conf", "bin"):
-                    self.assertTrue((project_root / "crate" / name).is_dir())
+                self.assertTrue((project_root / ".crate").is_symlink())
+                self.assertEqual(
+                    (project_root / ".crate").resolve(),
+                    storage_root.resolve(),
+                )
+                self.assertTrue(storage_root.is_dir())
+                for name in ("conf", "bin", "logs"):
+                    self.assertTrue((storage_root / name).is_dir())
+                self.assertTrue((storage_root / "history.json").is_file())
+                config = json.loads(
+                    (root / ".crates" / "buildcrate_config.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                self.assertEqual(
+                    config["projects"],
+                    [{
+                        "name": "new-project",
+                        "crate_directory": "/crates/new-project",
+                        "source_directory": str(source.resolve()),
+                    }],
+                )
                 self.assertEqual(
                     created.json()["source_directory"],
                     str(project_root / "src"),
@@ -478,6 +624,7 @@ class BuildctrlEndpointsTests(TestCase):
             self.assertEqual(removed.status_code, 204)
             self.assertEqual(missing.status_code, 404)
             self.assertFalse(project_root.exists())
+            self.assertFalse(storage_root.exists())
             self.assertEqual(marker.read_text(), "keep")
 
     def test_project_creation_requires_existing_source_directory(self) -> None:

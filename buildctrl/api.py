@@ -7,6 +7,8 @@ from .projects import (
     BuildRequest,
     CreateProjectRequest,
     DirectoryListing,
+    MountRequest,
+    MountStatus,
     OutputListing,
     ProjectBuildOptions,
     ProjectStatus,
@@ -16,10 +18,13 @@ from .projects import (
     get_directory_listing,
     get_build_log,
     get_output_listing,
+    add_mount,
+    get_mounts,
     get_project_build_options,
     get_project_build_history,
     get_project_snapshot,
     remove_project,
+    remove_mount,
     start_project_build,
     update_project_source,
 )
@@ -44,6 +49,36 @@ def read_projects() -> ProjectSnapshot:
 def read_directories(path: str = "/") -> DirectoryListing:
     try:
         return get_directory_listing(path)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/mounts", response_model=list[MountStatus])
+def read_mounts() -> list[MountStatus]:
+    try:
+        return get_mounts()
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/mounts", response_model=MountStatus, status_code=status.HTTP_201_CREATED)
+def add_source_mount(request: MountRequest) -> MountStatus:
+    try:
+        return add_mount(request.host, request.name)
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/mounts/{name}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_source_mount(name: str) -> None:
+    try:
+        remove_mount(name)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

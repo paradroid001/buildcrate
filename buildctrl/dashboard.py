@@ -4,7 +4,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi import Request
 from fastapi.templating import Jinja2Templates
 
-from .projects import get_output_listing, get_project_snapshot
+from .projects import get_mounts, get_output_listing, get_project_snapshot
 from .tooling import get_tool_snapshot
 
 
@@ -21,6 +21,7 @@ def read_dashboard(request: Request):
         context={
             "snapshot": get_tool_snapshot(),
             "projects": get_project_snapshot(),
+            "mounts": get_mounts(),
         },
     )
 

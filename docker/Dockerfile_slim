@@ -79,6 +79,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     BUILD_USER_PWD=buildcrate \
     BUILDCTRL_FASTAPI_MODE=dev \
     BUILDCRATE_PROJECTS_ROOT=/projects \
+    BUILDCRATE_SOURCE_ROOT=/source \
+    CRATES_ROOT=/crates \
     PATH="/opt/buildctrl-venv/bin:/opt/cmake/bin:/opt/zig:/opt/doxygen/bin:/opt/emsdk/upstream/emscripten:${PATH}"
 
 RUN apt-get update \
@@ -117,8 +119,8 @@ RUN apt-get update \
         "${BUILD_USER}" \
     && echo "${BUILD_USER} ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers \
     && echo "${BUILD_USER}:${BUILD_USER_PWD}" | chpasswd \
-    && mkdir -p /projects \
-    && chown -R "${BUILD_USER}:${BUILD_USER}" /projects
+    && mkdir -p /projects /crates /source \
+    && chown -R "${BUILD_USER}:${BUILD_USER}" /projects /crates /source
 
 COPY --from=toolchains /opt/cmake /opt/cmake
 COPY --from=toolchains /opt/zig /opt/zig
@@ -126,6 +128,7 @@ COPY --from=toolchains /opt/doxygen /opt/doxygen
 COPY --from=toolchains --chown=${BUILD_USER}:${BUILD_USER} /opt/emsdk /opt/emsdk
 COPY --from=toolchains /opt/buildctrl-venv /opt/buildctrl-venv
 COPY --chown=${BUILD_USER}:${BUILD_USER} ./buildctrl/ /buildctrl/
+COPY --chmod=755 ./docker/entrypoint.sh /usr/local/bin/buildcrate-entrypoint
 
 RUN ln -s /opt/emsdk "/home/${BUILD_USER}/emsdk" \
     && ln -s /opt/emsdk "/home/${BUILD_USER}/emsdk-${EMSDK_VERSION}" \
@@ -143,4 +146,5 @@ WORKDIR /home/${BUILD_USER}
 
 EXPOSE 8000
 
-CMD ["sh", "-c", "if [ \"${BUILDCTRL_FASTAPI_MODE:-run}\" = dev ]; then exec fastapi dev /buildctrl/main.py --reload-dir /buildctrl --port 8000; else exec fastapi run /buildctrl/main.py --port 8000; fi"]
+ENTRYPOINT ["/usr/local/bin/buildcrate-entrypoint"]
+CMD ["sh", "-c", "if [ \"${BUILDCTRL_FASTAPI_MODE:-run}\" = dev ]; then exec fastapi dev /buildctrl/main.py --reload-dir /buildctrl --host 0.0.0.0 --port 8000; else exec fastapi run /buildctrl/main.py --port 8000; fi"]

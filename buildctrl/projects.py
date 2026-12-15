@@ -49,6 +49,17 @@ class UpdateProjectSourceRequest(BaseModel):
     source_directory: str = Field(min_length=1)
 
 
+class MountRequest(BaseModel):
+    host: str = Field(min_length=1)
+    name: str | None = None
+
+
+class MountStatus(BaseModel):
+    host: str
+    name: str
+    target: str
+
+
 class DirectoryEntry(BaseModel):
     name: str
     path: str
@@ -173,7 +184,170 @@ def get_projects_root() -> Path:
 
 
 def get_crates_root() -> Path:
-    return get_projects_root() / ".crates"
+    if "CRATES_ROOT" in os.environ:
+        root = Path(os.environ["CRATES_ROOT"]).resolve()
+    elif "BUILDCRATE_PROJECTS_ROOT" in os.environ:
+        root = (get_projects_root() / ".crates").resolve()
+    else:
+        root = Path("/crates").resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    config_path = root / "buildcrate_config.json"
+    if not config_path.exists():
+        temporary = config_path.with_suffix(".json.tmp")
+        temporary.write_text(
+            json.dumps({"mounts": []}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        temporary.replace(config_path)
+    return root
+
+
+def get_source_root() -> Path:
+    return Path(
+        os.environ.get("BUILDCRATE_SOURCE_ROOT", "/source")
+    ).resolve()
+
+
+def _read_buildcrate_config() -> dict:
+    config_path = get_crates_root() / "buildcrate_config.json"
+    if not config_path.exists():
+        return {"mounts": []}
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Could not read {config_path}: {exc}") from exc
+    if not isinstance(config, dict):
+        raise ValueError(f"{config_path}: expected an object")
+    if not isinstance(config.get("mounts", []), list):
+        raise ValueError(f"{config_path}: mounts must be an array")
+    if "projects" in config and not isinstance(config["projects"], list):
+        raise ValueError(f"{config_path}: projects must be an array")
+    return config
+
+
+def _write_buildcrate_config(config: dict) -> None:
+    crates_root = get_crates_root()
+    config_path = crates_root / "buildcrate_config.json"
+    temporary = config_path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(config_path)
+
+
+def _sanitize_mount_name(name: str) -> str:
+    sanitized = re.sub(r"[^A-Za-z0-9_.-]+", "-", name).strip(".-")
+    return sanitized or "mount"
+
+
+def get_mounts() -> list[MountStatus]:
+    config = _read_buildcrate_config()
+    result = []
+    names = set()
+    for index, mount in enumerate(config.get("mounts", [])):
+        if isinstance(mount, str):
+            host = mount
+            name = None
+        elif isinstance(mount, dict):
+            host = mount.get("host") or mount.get("path")
+            name = mount.get("name")
+        else:
+            raise ValueError(f"mounts[{index}] must be a string or object")
+        if not isinstance(host, str) or not host:
+            raise ValueError(f"mounts[{index}] has no host directory")
+        name = _sanitize_mount_name(
+            name if isinstance(name, str) and name else Path(host).name or f"mount-{index + 1}"
+        )
+        if name in names:
+            raise ValueError(f"duplicate source mount name {name!r}")
+        names.add(name)
+        result.append(MountStatus(host=host, name=name, target=f"/source/{name}"))
+    return result
+
+
+def add_mount(host: str, name: str | None = None) -> MountStatus:
+    # Host paths are resolved and validated by the host-side launcher.
+    mount_name = _sanitize_mount_name(
+        name or Path(host).name or f"mount-{len(get_mounts()) + 1}"
+    )
+    if any(mount.name == mount_name for mount in get_mounts()):
+        raise FileExistsError(f"Mount '{mount_name}' already exists")
+
+    config = _read_buildcrate_config()
+    mounts = config.setdefault("mounts", [])
+    mounts.append({"host": host, "name": mount_name})
+    _write_buildcrate_config(config)
+    return MountStatus(host=host, name=mount_name, target=f"/source/{mount_name}")
+
+
+def remove_mount(name: str) -> None:
+    config = _read_buildcrate_config()
+    mounts = config.setdefault("mounts", [])
+    filtered = []
+    removed = False
+    for mount in mounts:
+        if isinstance(mount, str):
+            mount_name = _sanitize_mount_name(Path(mount).name)
+            host = mount
+        elif isinstance(mount, dict):
+            host = mount.get("host") or mount.get("path")
+            mount_name = _sanitize_mount_name(
+                mount.get("name")
+                if isinstance(mount.get("name"), str)
+                else Path(host).name if isinstance(host, str) else ""
+            )
+        else:
+            continue
+        if mount_name == name:
+            removed = True
+        else:
+            filtered.append(mount)
+    if not removed:
+        raise FileNotFoundError(f"Mount '{name}' does not exist")
+    config["mounts"] = filtered
+    _write_buildcrate_config(config)
+
+
+def _source_directory_in_container(source: Path) -> str:
+    config = _read_buildcrate_config()
+    for mount in config.get("mounts", []):
+        if isinstance(mount, str):
+            host = mount
+            name = Path(host).name
+        elif isinstance(mount, dict):
+            host = mount.get("host") or mount.get("path")
+            name = mount.get("name")
+        else:
+            continue
+        if not isinstance(host, str) or not host:
+            continue
+        host_path = Path(host).expanduser()
+        if not host_path.is_absolute():
+            host_path = get_crates_root() / host_path
+        host_path = host_path.resolve()
+        try:
+            relative = source.relative_to(host_path)
+        except ValueError:
+            continue
+        mount_name = _sanitize_mount_name(
+            name if isinstance(name, str) and name else host_path.name
+        )
+        target = Path("/source") / mount_name
+        if relative != Path("."):
+            target /= relative
+        return str(target)
+    if str(source).startswith("/source/"):
+        return str(source)
+    return str(source)
+
+
+def _project_crate(project: Path) -> Path:
+    project_root = project.parent
+    storage_link = project_root / ".crate"
+    if storage_link.exists() or storage_link.is_symlink():
+        try:
+            return storage_link.resolve()
+        except OSError:
+            return storage_link
+    return project_root / "crate"
 
 
 def get_directory_listing(path: str = "/") -> DirectoryListing:
@@ -208,6 +382,12 @@ def _project_directories(root: Path) -> list[Path]:
                 project.is_dir()
                 and not project.is_symlink()
                 and not project.name.startswith(".")
+                and (
+                    (project / "src").exists()
+                    or (project / "src").is_symlink()
+                    or (project / ".crate").exists()
+                    or (project / ".crate").is_symlink()
+                )
             )
         ),
         key=lambda project: project.name,
@@ -222,6 +402,67 @@ def _validate_project_name(name: str) -> None:
         or Path(name).name != name
     ):
         raise ValueError("Invalid project name")
+
+
+def _update_project_config(
+    name: str,
+    source: Path | None,
+) -> None:
+    config = _read_buildcrate_config()
+    projects = [
+        project
+        for project in config.setdefault("projects", [])
+        if not (
+            isinstance(project, dict)
+            and project.get("name") == name
+        )
+    ]
+    if source is not None:
+        projects.append(
+            {
+                "name": name,
+                "crate_directory": f"/crates/{name}",
+                "source_directory": _source_directory_in_container(source),
+            }
+        )
+    if projects:
+        config["projects"] = projects
+    else:
+        config.pop("projects", None)
+    _write_buildcrate_config(config)
+
+
+def restore_projects() -> None:
+    config = _read_buildcrate_config()
+    projects_root = get_projects_root()
+    crates_root = get_crates_root()
+    with _project_management_lock:
+        for entry in config.get("projects", []):
+            if not isinstance(entry, dict):
+                raise ValueError("Invalid project entry in buildcrate config")
+            name = entry.get("name")
+            source = entry.get("source_directory")
+            if not isinstance(name, str) or not isinstance(source, str):
+                raise ValueError("Project entry requires a name and source_directory")
+            _validate_project_name(name)
+            source_path = Path(source)
+            if not source_path.is_absolute():
+                raise ValueError(f"Project '{name}' source directory must be absolute")
+            crate = crates_root / name
+            if not crate.is_dir():
+                raise ValueError(f"Project '{name}' storage directory is missing: {crate}")
+            project = projects_root / name
+            if project.is_symlink():
+                raise ValueError(f"Project directory is a symlink: {project}")
+            project.mkdir(parents=True, exist_ok=True)
+            for link, target in ((project / ".crate", crate), (project / "src", source_path)):
+                if link.is_symlink():
+                    if link.resolve() != target.resolve():
+                        raise ValueError(f"Project link points to a different target: {link}")
+                elif link.exists():
+                    raise ValueError(f"Project link already exists and is not a symlink: {link}")
+                else:
+                    link.symlink_to(target, target_is_directory=True)
 
 
 def create_project(
@@ -241,28 +482,48 @@ def create_project(
     crates_root = get_crates_root()
     crates_root.mkdir(parents=True, exist_ok=True)
     if source == crates_root or crates_root in source.parents:
-        raise ValueError("Source directory cannot be inside .crates")
-    project_root = crates_root / name
+        raise ValueError("Source directory cannot be inside the crates storage")
+
+    projects_root = get_projects_root()
+    projects_root.mkdir(parents=True, exist_ok=True)
+    project_root = projects_root / name
+    storage_root = crates_root / name
+    if storage_root.exists():
+        raise FileExistsError(f"Project '{name}' already exists")
     if project_root.exists():
         raise FileExistsError(f"Project '{name}' already exists")
 
     with _project_management_lock:
+        if storage_root.exists():
+            raise FileExistsError(f"Project '{name}' already exists")
         if project_root.exists():
             raise FileExistsError(f"Project '{name}' already exists")
         project_root.mkdir()
         src = project_root / "src"
-        crate = project_root / "crate"
+        storage_link = project_root / ".crate"
+        crate = storage_root
         conf = crate / "conf"
         output = crate / "bin"
+        logs = crate / "logs"
         try:
+            crate.mkdir(parents=True)
+            storage_link.symlink_to(crate, target_is_directory=True)
             src.symlink_to(source, target_is_directory=True)
             conf.mkdir(parents=True)
             output.mkdir()
+            logs.mkdir()
+            (crate / "history.json").write_text(
+                json.dumps({"project": name, "builds": []}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            _update_project_config(name, source)
             build_system = _build_system(src)
             kits = _available_kits(src, build_system)
         except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
             try:
                 shutil.rmtree(project_root)
+                shutil.rmtree(storage_root)
+                _update_project_config(name, None)
             except OSError as cleanup_error:
                 raise OSError(
                     f"Project creation failed: {exc}; "
@@ -287,17 +548,29 @@ def create_project(
 def remove_project(name: str) -> None:
     _validate_project_name(name)
 
-    crates_root = get_crates_root()
-    project_root = crates_root / name
+    projects_root = get_projects_root()
+    project_root = projects_root / name
     if (
         not project_root.is_dir()
         or project_root.is_symlink()
-        or project_root.parent != crates_root
+        or project_root.parent != projects_root
     ):
         raise FileNotFoundError(f"Project '{name}' does not exist")
 
     with _project_management_lock:
+        storage_link = project_root / ".crate"
+        storage_root = get_crates_root() / name
+        if storage_link.is_symlink():
+            try:
+                storage_target = storage_link.resolve()
+            except OSError:
+                storage_target = None
+            if storage_target is not None and storage_target.parent == get_crates_root():
+                storage_root = storage_target
         shutil.rmtree(project_root)
+        if storage_root.is_dir() and storage_root.parent == get_crates_root():
+            shutil.rmtree(storage_root)
+        _update_project_config(name, None)
 
 
 def update_project_source(name: str, source_directory: str) -> ProjectStatus:
@@ -305,12 +578,12 @@ def update_project_source(name: str, source_directory: str) -> ProjectStatus:
     if not source_directory.strip():
         raise ValueError("Source directory is required")
 
-    crates_root = get_crates_root()
-    project_root = crates_root / name
+    projects_root = get_projects_root()
+    project_root = projects_root / name
     if (
         not project_root.is_dir()
         or project_root.is_symlink()
-        or project_root.parent != crates_root
+        or project_root.parent != projects_root
     ):
         raise FileNotFoundError(f"Project '{name}' does not exist")
 
@@ -319,8 +592,9 @@ def update_project_source(name: str, source_directory: str) -> ProjectStatus:
         raise FileNotFoundError(
             f"source directory does not exist: {source_directory}"
         )
+    crates_root = get_crates_root()
     if source == crates_root or crates_root in source.parents:
-        raise ValueError("Source directory cannot be inside .crates")
+        raise ValueError("Source directory cannot be inside the crates storage")
 
     source_link = project_root / "src"
     if source_link.exists() and not source_link.is_symlink():
@@ -331,6 +605,7 @@ def update_project_source(name: str, source_directory: str) -> ProjectStatus:
         try:
             temporary_link.symlink_to(source, target_is_directory=True)
             temporary_link.replace(source_link)
+            _update_project_config(name, source)
         except OSError:
             if temporary_link.is_symlink():
                 temporary_link.unlink()
@@ -447,7 +722,7 @@ def _write_json(path: Path, value: dict) -> None:
 
 
 def _project_kits(project: Path, create: bool = True) -> list[KitDefinition]:
-    conf = project.parent / "crate" / "conf"
+    conf = _project_crate(project) / "conf"
     conf.mkdir(parents=True, exist_ok=True)
     kit_path = conf / "kits.json"
     if not kit_path.exists():
@@ -507,14 +782,22 @@ def _available_variants(build_system: str | None) -> list[str]:
 
 
 def get_project_snapshot() -> ProjectSnapshot:
-    crates_root = get_crates_root()
+    projects_root = get_projects_root()
     projects = []
-    for project_root in _project_directories(crates_root):
+    project_roots = _project_directories(projects_root)
+    legacy_root = projects_root / ".crates"
+    if not project_roots and legacy_root.is_dir():
+        project_roots = _project_directories(legacy_root)
+    for project_root in project_roots:
         source = project_root / "src"
         source_is_symlink = source.is_symlink()
         source_available = source.is_dir()
-        source_target = os.readlink(source) if source_is_symlink else None
-        crate = project_root / "crate"
+        source_target = (
+            os.readlink(source)
+            if source_is_symlink
+            else str(source.resolve())
+        )
+        crate = _project_crate(source)
         configuration = crate / "conf"
         output = crate / "bin"
         build_system = _build_system(source) if source_available else None
@@ -568,9 +851,15 @@ def _resolve_project(name: str) -> Path | None:
         _validate_project_name(name)
     except ValueError:
         return None
-    crates_root = get_crates_root()
-    project_root = crates_root / name
-    if project_root.parent != crates_root:
+    projects_root = get_projects_root()
+    project_root = projects_root / name
+    if project_root.parent == projects_root:
+        source = project_root / "src"
+        if source.is_dir():
+            return source
+    legacy_root = projects_root / ".crates"
+    project_root = legacy_root / name
+    if project_root.parent != legacy_root:
         return None
     source = project_root / "src"
     return source if source.is_dir() else None
@@ -774,7 +1063,7 @@ def _append_build_history(record: _BuildRecord) -> None:
         ),
         tests=tests,
     )
-    history_path = record.project_directory.parent / "crate" / "history.json"
+    history_path = _project_crate(record.project_directory) / "history.json"
     with _history_lock:
         if history_path.exists():
             payload = json.loads(history_path.read_text(encoding="utf-8"))
@@ -807,8 +1096,7 @@ def start_project_build(
     if project is None:
         return None
 
-    project_root = project.parent
-    crate = project_root / "crate"
+    crate = _project_crate(project)
     logs = crate / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     output = crate / "bin" / kit / variant
@@ -875,7 +1163,7 @@ def get_project_build_history(name: str) -> BuildHistory | None:
     project = _resolve_project(name)
     if project is None:
         return None
-    history_path = project.parent / "crate" / "history.json"
+    history_path = _project_crate(project) / "history.json"
     if not history_path.exists():
         return BuildHistory(project=name, builds=[])
 
@@ -924,9 +1212,8 @@ def get_project_build_options(
     targets: list[str] = ["all"]
     error = None
     if build_system == "cmake" and selected_kit and selected_variant:
-        project_root = project.parent
         output = (
-            project_root / "crate" / "bin" / selected_kit / selected_variant
+            _project_crate(project) / "bin" / selected_kit / selected_variant
         )
         output.mkdir(parents=True, exist_ok=True)
         commands = _commands_for(
@@ -992,7 +1279,7 @@ def get_output_listing(project_name: str, relative_path: str = "") -> OutputList
     project = _resolve_project(project_name)
     if project is None:
         return None
-    project_output = (project.parent / "crate" / "bin").resolve()
+    project_output = (_project_crate(project) / "bin").resolve()
     requested = (project_output / relative_path).resolve()
     if requested != project_output and project_output not in requested.parents:
         return None
@@ -1029,7 +1316,8 @@ def get_build_log(build_id: str, offset: int = 0) -> BuildLog | None:
             log_path = record.log_path
     else:
         root = get_crates_root()
-        matches = list(root.glob(f"*/crate/logs/{build_id}.json"))
+        matches = list(root.glob(f"*/logs/{build_id}.json"))
+        matches.extend(root.glob(f"*/crate/logs/{build_id}.json"))
         if len(matches) != 1:
             return None
         metadata = json.loads(matches[0].read_text(encoding="utf-8"))

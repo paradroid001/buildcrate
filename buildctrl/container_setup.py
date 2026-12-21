@@ -67,6 +67,10 @@ def compose_config(crates_root: Path, repo_root: Path) -> None:
         "services": {
             "buildcrate": {
                 "image": "buildcrate-slim",
+                "build": {
+                    "context": "..",
+                    "dockerfile": "docker/Dockerfile_slim",
+                },
                 "volumes": [
                     {"type": "bind", "source": str(source).replace("$", "$$"), "target": target}
                     for source, target in mounts

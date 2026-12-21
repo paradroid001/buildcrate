@@ -94,7 +94,12 @@ class ContainerSetupTests(unittest.TestCase):
             compose = json.loads(
                 (repo / ".devcontainer" / "buildcrate.compose.json").read_text()
             )
-            volumes = compose["services"]["buildcrate"]["volumes"]
+            service = compose["services"]["buildcrate"]
+            self.assertEqual(service["build"], {
+                "context": "..",
+                "dockerfile": "docker/Dockerfile_slim",
+            })
+            volumes = service["volumes"]
             self.assertEqual(
                 [(volume["source"], volume["target"]) for volume in volumes[:2]],
                 [(str(path), target) for path, target in host_mounts(crates)],

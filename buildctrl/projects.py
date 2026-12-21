@@ -88,6 +88,8 @@ class TestSummary(BaseModel):
 
 class BuildHistoryEntry(BaseModel):
     id: str
+    kind: Literal["build", "pipeline"] = "build"
+    pipeline: str | None = None
     kit: str
     variant: str
     target: str
@@ -932,6 +934,17 @@ def _follow_up_command(
     return None
 
 
+def _ctest_command(output: Path, report: str | Path) -> list[str]:
+    return [
+        "ctest",
+        "--test-dir",
+        str(output),
+        "--output-on-failure",
+        "--output-junit",
+        str(report),
+    ]
+
+
 def _append_log(record: _BuildRecord, text: str) -> None:
     if not text:
         return
@@ -1008,18 +1021,12 @@ def _run_job(record: _BuildRecord) -> None:
                         str(record.output_directory),
                         "--parallel",
                     ])
-                    commands.append([
-                        "ctest",
-                        "--test-dir",
-                        str(record.output_directory),
-                        "--output-on-failure",
-                        "--output-junit",
-                        str(
-                            record.log_path.with_name(
-                                f"{record.job.id}-tests.xml"
-                            )
+                    commands.append(_ctest_command(
+                        record.output_directory,
+                        record.log_path.with_name(
+                            f"{record.job.id}-tests.xml"
                         ),
-                    ])
+                    ))
 
     with record.lock:
         record.job.return_code = return_code

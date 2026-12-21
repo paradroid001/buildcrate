@@ -14,6 +14,15 @@
     .panel { border: 1px solid var(--border); border-radius: .5rem; padding: 1rem; margin: 1rem 0; background: var(--surface); }
     .build-controls { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; margin-top: .75rem; }
     .build-controls label { display: grid; gap: .25rem; }
+    .pipeline-actions { display: flex; align-items: center; gap: .35rem; }
+    .pipeline-icon {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 2.5rem; height: 2.5rem; padding: .5rem; box-sizing: border-box;
+    }
+    .pipeline-icon svg { width: 1.1rem; height: 1.1rem; fill: none; stroke: currentColor; stroke-width: 2; }
+    .pipeline-heading { display: flex; align-items: center; gap: .75rem; }
+    .pipeline-reference summary { cursor: pointer; list-style: none; width: fit-content; }
+    .pipeline-reference summary::-webkit-details-marker { display: none; }
     .browse {
       display: inline-block;
       padding: .5rem .75rem;
@@ -36,6 +45,7 @@
       overflow-wrap: anywhere;
     }
     .build-console:empty::before { content: "Build log will appear here."; color: var(--muted); }
+    .pipeline-console:empty::before { content: "Select a stage to view its output."; }
     select { padding: .55rem; }
     .error { color: var(--danger); }
     .test-option { display: flex !important; flex-direction: row !important; align-items: center; gap: .45rem; }
@@ -92,8 +102,70 @@
     .history-table { width: 100%; border-collapse: collapse; font-size: .9rem; }
     .history-table th, .history-table td { padding: .55rem; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
     .history-status { font-weight: 700; }
-    .history-success { color: var(--success); }
+    .history-succeeded { color: var(--success); }
     .history-failed { color: var(--danger); }
+    .pipeline-stages { display: flex; align-items: flex-start; overflow-x: auto; padding: .5rem; list-style: none; }
+    .pipeline-stages li { display: flex; align-items: flex-start; flex: none; }
+    .pipeline-stages li:not(:last-child)::after {
+      content: "\2192"; width: 3rem; margin-top: 2.2rem; text-align: center; color: var(--muted);
+    }
+    .pipeline-stages button {
+      display: grid; justify-items: center; gap: .35rem; width: 9rem;
+      border: 1px solid transparent; border-radius: .4rem; background: transparent;
+      text-align: center; overflow-wrap: anywhere;
+    }
+    .pipeline-stages button[aria-pressed="true"] { border-color: var(--accent); background: var(--surface-raised); }
+    .pipeline-stage-ring {
+      position: relative; display: grid; place-items: center; width: 4rem; height: 4rem;
+      color: var(--muted); font-weight: 700;
+    }
+    .pipeline-stage-ring::before {
+      content: ""; position: absolute; inset: 0; border: .3rem solid var(--border); border-radius: 50%;
+    }
+    .pipeline-stages .running .pipeline-stage-ring::before {
+      border-top-color: var(--accent); animation: pipeline-spin 1s linear infinite;
+    }
+    .pipeline-stages .has-progress .pipeline-stage-ring::before,
+    .pipeline-stages .has-results .pipeline-stage-ring::before {
+      border: 0; background: var(--ring-gradient); animation: none;
+      -webkit-mask: radial-gradient(transparent 62%, #000 64%);
+      mask: radial-gradient(transparent 62%, #000 64%);
+    }
+    .pipeline-stages .succeeded .pipeline-stage-ring::before { border-color: var(--success); }
+    .pipeline-stages .failed .pipeline-stage-ring::before,
+    .pipeline-stages .interrupted .pipeline-stage-ring::before { border-color: var(--danger); }
+    .pipeline-stage-name { font-weight: 700; }
+    .pipeline-stage-progress {
+      display: block; width: 100%; height: .4rem; overflow: hidden;
+      border-radius: .2rem; background: var(--border);
+    }
+    .pipeline-stage-progress::before {
+      content: ""; display: block; width: 0; height: 100%; background: var(--accent);
+    }
+    .pipeline-stages .running .pipeline-stage-progress::before {
+      width: 40%; animation: pipeline-progress 1.2s ease-in-out infinite alternate;
+    }
+    .pipeline-stages .running.has-progress .pipeline-stage-progress::before {
+      width: var(--progress); animation: none;
+    }
+    .pipeline-stages .succeeded .pipeline-stage-progress::before { width: 100%; background: var(--success); }
+    .pipeline-stages .failed .pipeline-stage-progress::before,
+    .pipeline-stages .interrupted .pipeline-stage-progress::before { width: 100%; background: var(--danger); }
+    .pipeline-stage-status { color: var(--muted); font-size: .85rem; }
+    .pipeline-stages .failed .pipeline-stage-status,
+    .pipeline-stages .interrupted .pipeline-stage-status, .pipeline-error { color: var(--danger); }
+    @keyframes pipeline-spin { to { transform: rotate(360deg); } }
+    @keyframes pipeline-progress { to { transform: translateX(150%); } }
+    @media (prefers-reduced-motion: reduce) {
+      .pipeline-stages .running .pipeline-stage-ring::before { animation: none; }
+      .pipeline-stages .running .pipeline-stage-progress::before { animation: none; }
+    }
+    .pipeline-editor label { display: grid; gap: .25rem; margin-top: .75rem; }
+    .pipeline-editor .stage-report-label[hidden] { display: none; }
+    .pipeline-editor input, .pipeline-editor select, .pipeline-editor textarea { padding: .5rem; }
+    .pipeline-editor textarea { width: 100%; box-sizing: border-box; font-family: ui-monospace, monospace; }
+    .pipeline-editor fieldset { margin: .75rem 0; border: 1px solid var(--border); }
+    .pipeline-editor fieldset .build-controls { margin-bottom: .5rem; }
     header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
   </style>
 </head>
@@ -136,9 +208,144 @@
       <p class="error">{{ project.configuration_error }}</p>
       {% endif %}
     </section>
+    <section class="panel">
+      <div class="pipeline-heading">
+        <h2>Pipelines</h2>
+        <button type="button" class="pipeline-reference-link pipeline-icon" title="Pipeline syntax and options"
+                aria-label="Pipeline syntax and options" aria-controls="pipeline-reference" aria-expanded="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 0 1 6 0c0 2-3 2-3 4m0 3v1"/></svg>
+        </button>
+      </div>
+      <p>Compose pipelines here or edit JSON files in <code>{{ project.configuration_directory }}/pipelines</code>.</p>
+      {% if project.buildable %}
+      <p>Kit and variant are shared with the Build controls below; changing either selection updates both.</p>
+      {% endif %}
+      <div class="build-controls">
+        <label>Pipeline <select class="pipeline-select"></select></label>
+        <div class="pipeline-actions" role="group" aria-label="Pipeline actions">
+          <button type="button" class="pipeline-edit pipeline-icon" title="Edit pipeline" aria-label="Edit pipeline" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m16 3 5 5L8 21H3v-5ZM13 6l5 5"/></svg>
+          </button>
+          <button type="button" class="pipeline-clone pipeline-icon" title="Clone pipeline" aria-label="Clone pipeline" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg>
+          </button>
+          <button type="button" class="pipeline-start pipeline-icon" title="Run pipeline" aria-label="Run pipeline" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 4 14 8-14 8Z"/></svg>
+          </button>
+          <button type="button" class="pipeline-new pipeline-icon" title="New pipeline" aria-label="New pipeline">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>
+          </button>
+          <button type="button" class="pipeline-refresh pipeline-icon" title="Refresh pipelines and runs" aria-label="Refresh pipelines and runs">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7a9 9 0 1 0 1 8M20 2v6h-6"/></svg>
+          </button>
+        </div>
+        {% if project.buildable %}
+        <label>Kit
+          <select class="pipeline-kit">
+            {% for kit in project.kits %}
+            <option value="{{ kit }}">{{ kit | title }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label>Variant
+          <select class="pipeline-variant">
+            {% for variant in project.variants %}
+            <option value="{{ variant }}">{{ variant }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        {% endif %}
+        <label>Run <select class="pipeline-runs"></select></label>
+      </div>
+      <p class="pipeline-error" role="alert"></p>
+      <form class="pipeline-editor" hidden>
+        <h3 class="pipeline-editor-title">New pipeline</h3>
+        <label>Pipeline name <input class="pipeline-name" required autocomplete="off"></label>
+        {% if project.buildable %}
+        <div class="build-controls">
+          <label>Suggested stage
+            <select class="pipeline-suggestion">
+              <option value="">Loading suggestions...</option>
+            </select>
+          </label>
+          <button type="button" class="pipeline-add-suggestion" disabled>Add suggestion</button>
+        </div>
+        {% endif %}
+        <div class="pipeline-editor-stages"></div>
+        <div class="build-controls">
+          <button type="button" class="pipeline-add-stage">Add stage</button>
+          <button type="submit">Save pipeline</button>
+          <button type="button" class="pipeline-cancel">Cancel</button>
+        </div>
+        <p class="pipeline-editor-message" role="status" aria-live="polite"></p>
+      </form>
+      <template class="pipeline-stage-template">
+        <fieldset>
+          <legend>Stage</legend>
+          <label>Stage name <input class="stage-name" required></label>
+          <label>Command (JSON array of strings)
+            <textarea class="stage-command" rows="3" required placeholder='["make", "test"]'></textarea>
+          </label>
+          <label>Progress interpreter
+            <select class="stage-interpreter">
+              <option value="">Indeterminate (default)</option>
+              <option value="ctest">CTest</option>
+            </select>
+          </label>
+          <label class="stage-report-label" hidden>JUnit report path (optional)
+            <input class="stage-report" placeholder="${BUILDCRATE_RUN_DIR}/tests.xml">
+          </label>
+          <div class="build-controls">
+            <button type="button" class="stage-up">Move up</button>
+            <button type="button" class="stage-down">Move down</button>
+            <button type="button" class="stage-remove">Remove stage</button>
+          </div>
+        </fieldset>
+      </template>
+      <details id="pipeline-reference" class="pipeline-reference">
+        <summary class="pipeline-icon" title="Pipeline stage syntax reference" aria-label="Pipeline stage syntax reference">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 5-7 7 7 7m8-14 7 7-7 7m-2-16-4 18"/></svg>
+        </summary>
+        <p>A pipeline is a JSON object with a non-empty <code>stages</code> array. Each stage has a non-empty
+          <code>name</code> and a non-empty <code>command</code> array of strings; its first element is the executable.
+          Set optional <code>progress</code> to <code>ctest</code> to interpret CTest output, and optionally set
+          <code>junit_report</code> to the report path passed to CTest's <code>--output-junit</code>.</p>
+        <pre><code>{
+  "stages": [
+    {"name": "Build", "command": ["cmake", "--build", "${BUILDCRATE_BUILD_DIR}"]},
+    {"name": "Test", "command": ["ctest", "--test-dir", "${BUILDCRATE_BUILD_DIR}", "--output-junit", "${BUILDCRATE_RUN_DIR}/tests.xml"], "progress": "ctest", "junit_report": "${BUILDCRATE_RUN_DIR}/tests.xml"}
+  ]
+}</code></pre>
+        <p>Stages run in order from the project source directory and stop on failure. By default, running stage bars
+          indicate activity, not a percentage. CTest progress shows completed tests once CTest emits a result;
+          its optional JUnit report supplies final passed, failed and skipped counts. Missing or invalid reports
+          are displayed as errors without changing the command's exit status. Arguments are passed directly,
+          not interpreted by a shell. Recognized <code>${BUILDCRATE_...}</code> placeholders expand within each
+          argument; their values are also exported as environment variables.</p>
+        <ul>
+          <li><code>BUILDCRATE_SOURCE_DIR</code>, <code>BUILDCRATE_CRATE_DIR</code>, <code>BUILDCRATE_OUTPUT_DIR</code>: source, crate and crate bin directories.</li>
+          <li><code>BUILDCRATE_PROJECT</code>, <code>BUILDCRATE_PIPELINE</code>, <code>BUILDCRATE_RUN_ID</code>: project, pipeline and run identifiers.</li>
+          <li><code>BUILDCRATE_RUN_DIR</code>, <code>BUILDCRATE_LOG_DIR</code>: run and crate logs directories.</li>
+          <li><code>BUILDCRATE_STAGE_INDEX</code>, <code>BUILDCRATE_STAGE_NAME</code>, <code>BUILDCRATE_STAGE_LOG</code>: zero-based stage index, name and captured log path.</li>
+          <li><code>BUILDCRATE_KIT</code>, <code>BUILDCRATE_VARIANT</code>, <code>BUILDCRATE_BUILD_DIR</code>: selected build kit, variant and output directory.</li>
+          <li><code>BUILDCRATE_C_COMPILER</code>, <code>BUILDCRATE_CXX_COMPILER</code>: selected kit's configured compiler executables.</li>
+        </ul>
+        <p>Pipeline runs use the selected kit and variant shared with the Build controls, if available. Compiler variables are
+          available only when configured in that kit. Referencing an unavailable placeholder fails the stage;
+          unknown placeholders remain unchanged. The stage log is managed by Buildcrate; write reports to
+          separate files. For shell scripts use quoted environment references such as
+          <code>"$BUILDCRATE_BUILD_DIR"</code> instead of placeholders, which are substituted before shell parsing.
+          Run only trusted commands; they execute with the server's permissions.</p>
+      </details>
+      <p class="pipeline-status" aria-live="polite">No pipeline run selected.</p>
+      <ol class="pipeline-stages" aria-label="Pipeline stages"></ol>
+      <h3 class="pipeline-log-title">Stage output</h3>
+      <pre class="build-console pipeline-console" role="log" aria-live="polite"></pre>
+    </section>
     {% if project.buildable %}
     <section class="panel">
       <h2>Build</h2>
+      <p>Kit and variant are shared with the Pipeline controls above.</p>
       <div class="build-controls">
         <label>Kit
           <select class="kit">
@@ -172,7 +379,7 @@
           <p class="test-counts"></p>
         </div>
       </section>
-      <pre class="build-console" role="log" aria-live="polite"></pre>
+      <pre class="build-console build-output" role="log" aria-live="polite"></pre>
     </section>
     {% else %}
     <section class="panel">
@@ -182,13 +389,13 @@
     <section class="panel">
       <div>
         <h2>Build history</h2>
-        <p class="history-summary">No completed builds yet.</p>
+        <p class="history-summary">No completed builds or pipeline runs yet.</p>
       </div>
       <div class="history-grid">
         <div class="chart-card">
-          <h3>Build duration</h3>
+          <h3>Build and pipeline duration</h3>
           <svg class="history-chart duration-chart" viewBox="0 0 520 190"
-               role="img" aria-label="Build duration over time"></svg>
+               role="img" aria-label="Build and pipeline duration over time"></svg>
           <div class="chart-legend duration-legend" aria-label="Build duration kit legend"></div>
         </div>
         <div class="chart-card">
@@ -204,7 +411,7 @@
             <tr>
               <th>When</th>
               <th>Kit</th>
-              <th>Variant / target</th>
+              <th>Variant / target or pipeline</th>
               <th>Duration</th>
               <th>Tests</th>
               <th>Status</th>
@@ -216,13 +423,14 @@
     </section>
   </main>
   <script src="/static/themes.js?v=2"></script>
+  <script src="/static/pipelines.js"></script>
   <script>
     const projectElement = document.querySelector("[data-project]");
     const project = projectElement.dataset.project;
     const kit = projectElement.querySelector(".kit");
     const variant = projectElement.querySelector(".variant");
     const target = projectElement.querySelector(".target");
-    const consoleElement = projectElement.querySelector(".build-console");
+    const consoleElement = projectElement.querySelector(".build-output");
     const buildButton = projectElement.querySelector(".build");
     const runTests = projectElement.querySelector(".run-tests");
     const testResults = projectElement.querySelector(".test-results");
@@ -329,15 +537,18 @@
           cy: y,
           r: 5,
           class: "chart-point",
-          fill: kitColor(point.kit, kits)
+          fill: kitColor(point.kit, kits),
+          tabindex: "0"
         });
         if (point.status === "failed") {
           circle.setAttribute("stroke", "var(--danger)");
           circle.setAttribute("stroke-width", "4");
         }
         const title = svgElement("title");
-        title.textContent =
-          `${new Date(point.finished_at).toLocaleString()}: ${formatter(point.value)}`;
+        title.textContent = `${point.label} — ${point.kit} — ` +
+          `${new Date(point.finished_at).toLocaleString()}: ${formatter(point.value)}; ` +
+          `${point.statusLabel}`;
+        circle.setAttribute("aria-label", title.textContent);
         circle.append(title);
         if (point.status === "failed") {
           circle.style.stroke = "var(--danger)";
@@ -383,7 +594,8 @@
     const renderHistory = (history) => {
       const builds = history.builds.slice(-30);
       if (!builds.length) {
-        historySummary.textContent = "No completed builds yet.";
+        historySummary.textContent = "No completed builds or pipeline runs yet.";
+        historyRows.replaceChildren();
         renderTrendChart(
           projectElement.querySelector(".duration-chart"),
           projectElement.querySelector(".duration-legend"),
@@ -399,8 +611,8 @@
 
       const successful = builds.filter((build) => build.status === "succeeded").length;
       historySummary.textContent =
-        `${history.builds.length} builds recorded — ${successful}/${builds.length} ` +
-        `recent builds succeeded.`;
+        `${history.builds.length} builds and pipeline runs recorded — ${successful}/${builds.length} ` +
+        `recent entries succeeded.`;
       renderTrendChart(
         projectElement.querySelector(".duration-chart"),
         projectElement.querySelector(".duration-legend"),
@@ -408,6 +620,8 @@
           value: build.duration_seconds,
           status: build.status,
           kit: build.kit,
+          label: build.kind === "pipeline" ? `Pipeline: ${build.pipeline}` : `Build: ${build.variant} / ${build.target}`,
+          statusLabel: `Run ${build.status}`,
           finished_at: build.finished_at
         })),
         (value) => `${value.toFixed(value < 10 ? 1 : 0)}s`
@@ -422,6 +636,8 @@
             : 0,
           status: build.tests.failed ? "failed" : build.status,
           kit: build.kit,
+          label: build.kind === "pipeline" ? `Pipeline: ${build.pipeline}` : `Build: ${build.variant} / ${build.target}`,
+          statusLabel: `Tests ${build.tests.failed ? "failed" : "succeeded"}; run ${build.status}`,
           finished_at: build.finished_at
         })),
         (value) => `${Math.round(value)}%`
@@ -481,6 +697,7 @@
           target.append(option);
         }
         target.disabled = false;
+        target.dispatchEvent(new Event("change", {bubbles: true}));
         if (options.error) consoleElement.textContent = options.error;
       } catch (error) {
         consoleElement.textContent = `Could not load build targets: ${error}`;
@@ -528,6 +745,7 @@
               consoleElement.textContent +=
                 `\nBuild ${update.status} (exit ${update.return_code}).\n`;
               consoleElement.scrollTop = consoleElement.scrollHeight;
+              projectElement.addEventListener("pipeline-history-changed", loadHistory);
               loadHistory();
               break;
             }

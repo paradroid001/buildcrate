@@ -1,5 +1,21 @@
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Query, Request, status
 
+from .pipelines import (
+    PipelineDefinition,
+    PipelineRequest,
+    PipelineRun,
+    PipelineStageSuggestion,
+    StageLog,
+    get_pipeline_run,
+    get_pipeline,
+    get_stage_log,
+    get_pipeline_suggestions,
+    list_pipeline_runs,
+    list_pipelines,
+    pipeline_build_history,
+    save_pipeline,
+    start_pipeline,
+)
 from .projects import (
     BuildJob,
     BuildHistory,
@@ -43,6 +59,100 @@ def read_tools() -> ToolSnapshot:
 @router.get("/projects", response_model=ProjectSnapshot)
 def read_projects() -> ProjectSnapshot:
     return get_project_snapshot()
+
+
+@router.get("/projects/{name}/pipelines", response_model=list[str])
+def read_pipelines(name: str) -> list[str]:
+    try:
+        return list_pipelines(name)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get(
+    "/projects/{name}/pipeline-suggestions",
+    response_model=list[PipelineStageSuggestion],
+)
+def read_pipeline_suggestions(
+    name: str,
+    kit: str,
+    variant: str,
+    target: str = "all",
+) -> list[PipelineStageSuggestion]:
+    try:
+        return get_pipeline_suggestions(name, kit, variant, target)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/projects/{name}/pipelines/{pipeline}", response_model=PipelineDefinition, response_model_exclude_unset=True)
+def read_pipeline(name: str, pipeline: str) -> PipelineDefinition:
+    try:
+        return get_pipeline(name, pipeline)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/projects/{name}/pipelines/{pipeline}", response_model=PipelineDefinition, response_model_exclude_unset=True, status_code=201)
+@router.put("/projects/{name}/pipelines/{pipeline}", response_model=PipelineDefinition, response_model_exclude_unset=True)
+def write_pipeline(name: str, pipeline: str, definition: PipelineDefinition, request: Request) -> PipelineDefinition:
+    try:
+        save_pipeline(name, pipeline, definition, create=request.method == "POST")
+        return definition
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail="Pipeline already exists") from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/projects/{name}/pipeline-runs", response_model=list[PipelineRun])
+def read_pipeline_runs(name: str) -> list[PipelineRun]:
+    try:
+        return list_pipeline_runs(name)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/projects/{name}/pipeline-runs", response_model=PipelineRun, status_code=202)
+def create_pipeline_run(name: str, request: PipelineRequest) -> PipelineRun:
+    try:
+        return start_pipeline(name, request.pipeline, request.kit, request.variant)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/projects/{name}/pipeline-runs/{run_id}", response_model=PipelineRun)
+def read_pipeline_run(name: str, run_id: str) -> PipelineRun:
+    try:
+        return get_pipeline_run(name, run_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/projects/{name}/pipeline-runs/{run_id}/stages/{index}/log", response_model=StageLog)
+def read_pipeline_stage_log(
+    name: str, run_id: str, index: int, offset: int = Query(default=0, ge=0),
+) -> StageLog:
+    try:
+        return get_stage_log(name, run_id, index, offset)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/directories", response_model=DirectoryListing)
@@ -182,6 +292,8 @@ def read_project_build_history(name: str) -> BuildHistory:
     history = get_project_build_history(name)
     if history is None:
         raise HTTPException(status_code=404, detail="Project not found")
+    history.builds.extend(pipeline_build_history(name))
+    history.builds.sort(key=lambda build: build.finished_at)
     return history
 
 

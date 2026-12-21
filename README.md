@@ -50,8 +50,9 @@ for VS Code to open:
 python3 buildctrl/container_setup.py attach buildcrate --workspace-folder /projects/example
 ```
 The devcontainer initialization similarly uses host `CRATES_ROOT`, or prompts
-for a directory when available, and requires Docker Compose. Build the image
-once after updating Buildcrate's application or startup code.
+for a directory when available, and requires Docker Compose. It builds the slim
+image from this repository; use **Dev Containers: Rebuild Container** after
+updating Buildcrate's application or startup code.
 
 Both startup paths create `buildcrate_config.json` in storage if absent. Its
 `mounts` array accepts host directory strings or objects such as
@@ -75,10 +76,11 @@ an existing container's bind mounts, so `docker restart` alone is not sufficient
 Buildcrate stores persistent project state under `/crates/<project>`. It also creates `/projects/<project>`, with `.crate` symlinked to the persistent directory and `src` symlinked to the selected directory below `/source`. These project links are restored from the configuration whenever the container starts, before its command runs, and when the application starts outside the container. Links can be restored even if a source directory is unavailable.
 
 If projects are missing after a restart, ensure the container was created from an
-image built with the current startup code. Rebuild the selected image using the
-commands above, then recreate the standalone container or use **Dev Containers:
-Rebuild Container**. Restarting an existing container does not update its image. In a devcontainer
-with this repository mounted, links can also be restored for the current session:
+image built with the current startup code. For a standalone container, rebuild
+the selected image using the commands above and recreate the container. For a
+devcontainer, use **Dev Containers: Rebuild Container**. Restarting an existing
+container does not update its image. In a devcontainer with this repository
+mounted, links can also be restored for the current session:
 
 ```sh
 cd /workspaces/buildcrate
@@ -86,5 +88,106 @@ python3 -c 'from buildctrl.projects import restore_projects; restore_projects()'
 ```
 
 `GET /api/projects` lists managed projects and their available kits and variants. Kit-to-compiler mappings are stored in `/crates/<project>/conf/kits.json` and recreated from detected defaults when absent. Automatically generated kit names include the detected compiler name and version. `GET /api/projects/<project>/options?kit=<kit>&variant=<variant>` configures the kit and variant and returns available CMake targets. `POST /api/projects/<project>/build` starts a background build with a kit, variant, and target. Build artifacts are stored under `/crates/<project>/bin/<kit>/<variant>`, logs under `/crates/<project>/logs`, and build history under `/crates/<project>/history.json`. Poll `GET /api/logs/<job>?offset=<bytes>` for incremental output and completion status.
+
+### Project pipelines
+
+On the project page, use the **New pipeline** (+) icon to add and reorder stages and save,
+or select a pipeline and use **Edit pipeline**. The page links to a syntax and
+options reference. Stage commands are JSON arrays of strings. Pipeline names
+cannot start with a dot or contain a slash. Creating a pipeline cannot overwrite
+an existing one.
+
+When a buildable project is selected, the pipeline editor can insert suggestions
+generated from the normal build commands for the selected kit, variant, and build
+target. For CMake projects these include configure, build-target, and CTest stages.
+Inserted suggestions remain editable like any other stage.
+
+Definitions are stored as JSON files in `/crates/<project>/conf/pipelines/`.
+They can also be edited directly; the filename without `.json` is its name in
+the **Pipelines** dropdown. For example, `ci.json`:
+
+```json
+{
+  "stages": [
+    {"name": "Configure", "command": ["cmake", "-S", "${BUILDCRATE_SOURCE_DIR}", "-B", "${BUILDCRATE_BUILD_DIR}", "-DCMAKE_BUILD_TYPE=${BUILDCRATE_VARIANT}", "-DCMAKE_C_COMPILER=${BUILDCRATE_C_COMPILER}"]},
+    {"name": "Build", "command": ["cmake", "--build", "${BUILDCRATE_BUILD_DIR}"]},
+    {"name": "Test", "command": ["ctest", "--test-dir", "${BUILDCRATE_BUILD_DIR}", "--output-on-failure", "--output-junit", "${BUILDCRATE_RUN_DIR}/tests.xml"], "progress": "ctest", "junit_report": "${BUILDCRATE_RUN_DIR}/tests.xml"}
+  ]
+}
+```
+
+Use **Refresh pipelines and runs** after editing files or to discover runs
+started elsewhere, select a pipeline, and use the **Run pipeline** icon.
+The compact controls have tooltips and accessible labels; the help icon opens
+the pipeline stage syntax reference. The selected run refreshes every two
+seconds only while queued or running, then stops after fetching its final
+results and stage output. Selecting a run or stage loads it immediately.
+If an update fails, use **Refresh pipelines and runs** to retry.
+Build history includes completed pipeline runs, including earlier saved runs,
+alongside builds. Pipeline test results combine available stage reports. Hover
+or focus a graph point to see its run status and, for test points, test status.
+Runs without a recorded kit or variant are shown as unspecified.
+Connected stage nodes show their status. By default a running stage is
+indeterminate. Set a stage's `progress` to `"ctest"` (or select **CTest** in
+the editor) to display completed/total tests from normal CTest output. Progress
+appears after the first result; unsupported or absent output remains
+indeterminate. Optionally set `junit_report` to the same path passed to
+`--output-junit`: once the command exits, the node shows the passed, failed and
+skipped results using the same JUnit summary as Build. Paths support pipeline
+placeholders and relative paths are resolved from the source directory. Use a
+run-specific path to avoid stale reports. Missing or invalid reports are shown
+as errors but do not alter the stage's exit status.
+Click a stage to inspect its
+live combined standard output and error; the run
+selector also opens previous runs. Stages run sequentially from the project
+source directory and stop at the first nonzero exit; remaining stages are
+skipped. Commands are argument arrays, not shell strings. Recognized
+`${BUILDCRATE_...}` placeholders are replaced within each argument, without
+word splitting, before starting the process. The same values are also exported
+as environment variables:
+
+| Variable | Value |
+| --- | --- |
+| `BUILDCRATE_SOURCE_DIR`, `BUILDCRATE_CRATE_DIR`, `BUILDCRATE_OUTPUT_DIR` | Source, crate, and crate `bin` directories |
+| `BUILDCRATE_PROJECT`, `BUILDCRATE_PIPELINE`, `BUILDCRATE_RUN_ID` | Project and pipeline names and unique run ID |
+| `BUILDCRATE_RUN_DIR`, `BUILDCRATE_LOG_DIR` | Run directory and crate logs directory |
+| `BUILDCRATE_STAGE_INDEX`, `BUILDCRATE_STAGE_NAME`, `BUILDCRATE_STAGE_LOG` | Zero-based stage index, stage name, and captured log path |
+| `BUILDCRATE_KIT`, `BUILDCRATE_VARIANT`, `BUILDCRATE_BUILD_DIR` | Selected kit, variant, and `bin/<kit>/<variant>` |
+| `BUILDCRATE_C_COMPILER`, `BUILDCRATE_CXX_COMPILER` | Compiler executables configured in the selected kit, if specified |
+
+The Pipeline and Build controls show the same kit and variant selections;
+changing either updates both. A run uses the selections at the time it starts.
+API clients may
+provide both `kit` and `variant` in the run request. Pipelines still run without
+these when no build selection is available. Kit, variant, build directory, and
+compiler variables are then unavailable, as are compiler variables not defined
+by the kit. Referencing an unavailable placeholder fails the stage with an
+error. Unknown placeholders are left unchanged. The example requires a kit
+with a C compiler and is not a substitute for kit-specific CMake toolchain or
+command-prefix settings.
+
+Use a shell explicitly when scripting is needed. Inside shell scripts, prefer
+quoted environment references such as `"$BUILDCRATE_BUILD_DIR"` instead of
+placeholders: placeholder substitution occurs before the shell parses the
+script and does not escape shell metacharacters. The stage log is managed by
+Buildcrate; write other reports to separate files, for example in the run
+directory. Artifacts and directories are managed by the commands. Output
+appears as the command writes it, so some tools may require unbuffered mode.
+Only run trusted pipeline files: their commands execute with the Buildcrate
+server's permissions.
+
+Runs and stage logs are stored under `/crates/<project>/logs/pipelines/`.
+Runs execute in the application process, are not resumed after a restart, and
+are reported as interrupted if their owning process is gone. Run the server
+with one application worker for pipeline status tracking.
+The API lists definitions at `GET /api/projects/<project>/pipelines`, starts
+runs with `POST /api/projects/<project>/pipeline-runs` and body
+`{"pipeline":"ci","kit":"<kit>","variant":"Debug"}` (kit and variant are
+optional together), and lists or retrieves runs at that same path and
+`/<run-id>`. Retrieve a definition using `GET /api/projects/<project>/pipelines/<pipeline>`,
+create it using `POST` to that path, and update it using `PUT` to that path;
+both write methods accept the definition JSON above. Poll
+`/<run-id>/stages/<index>/log?offset=<bytes>` for incremental
+stage output (indexes start at zero); use `next_offset` for the next request.
 
 `POST /api/projects` requires a name and source directory, for example `{"name":"example","source_directory":"/source/example"}`. It creates `/projects/example` and `/crates/example`, including `conf`, `bin`, `logs`, and `history.json`, links `/projects/example/src` to the selected source directory, and links `/projects/example/.crate` to persistent state. It also records the project name and container paths in the `projects` array in `buildcrate_config.json`. If a mount changes and the source link becomes invalid, the dashboard flags the project and allows a replacement source directory to be selected. `PATCH /api/projects/<project>/source` accepts `{"source_directory":"/source/new/path"}` and atomically updates the link. `DELETE /api/projects/<project>` removes the project links, config entry, and persistent state directory, while leaving the external source directory untouched.

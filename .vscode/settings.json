@@ -1,5 +1,5 @@
 {
-    "cmake.sourceDirectory": "/workspaces/buildcrate/example",
+    "cmake.sourceDirectory": "/source/gamedev/buildcrate/example",
     "python-envs.pythonProjects": [
         {
             "path": "buildctrl",

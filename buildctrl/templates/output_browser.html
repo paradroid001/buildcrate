@@ -7,7 +7,7 @@
   <link rel="stylesheet" href="/static/themes.css?v=2">
   <style>
     body { margin: 0; }
-    main { max-width: 900px; margin: 0 auto; padding: 2rem; }
+    main { padding: 2rem; }
     a { color: var(--accent); }
     header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
     li { padding: .45rem 0; font-family: ui-monospace, monospace; }
@@ -36,7 +36,7 @@
         </select>
       </label>
     </header>
-    <p><code>/crates/{{ project }}/bin/{{ path }}</code></p>
+    <p><code>/crates/{{ project }}/build/{{ path }}</code></p>
     <ul>
       {% if path %}
       <li><a href="?path={{ path.rsplit('/', 1)[0] if '/' in path else '' }}">..</a></li>

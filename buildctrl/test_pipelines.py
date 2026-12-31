@@ -49,7 +49,7 @@ class PipelineTests(TestCase):
 
         (self.source / "CMakeLists.txt").touch()
         (self.crate / "conf" / "kits.json").write_text(json.dumps({
-            "kits": [{"name": "custom", "c_compiler": sys.executable}]
+            "kits": [{"name": "custom-GCC", "c_compiler": sys.executable}]
         }))
         page = self.client.get("/dashboard/projects/example").text
         pipeline_section = page.split("<h2>Pipelines</h2>", 1)[1].split("<h2>Build</h2>", 1)[0]
@@ -58,7 +58,9 @@ class PipelineTests(TestCase):
         self.assertIn('class="pipeline-suggestion"', pipeline_section)
         self.assertIn('class="pipeline-add-suggestion"', pipeline_section)
         self.assertIn('class="stage-command"', pipeline_section)
-        self.assertIn('value="custom"', pipeline_section)
+        self.assertIn('<option value="custom-GCC">custom-GCC</option>', pipeline_section)
+        build_section = page.split("<h2>Build</h2>", 1)[1]
+        self.assertIn('<option value="custom-GCC">custom-GCC</option>', build_section)
         self.assertIn('value="Debug"', pipeline_section)
         self.assertIn("changing either selection updates both", pipeline_section)
 
@@ -435,13 +437,13 @@ class PipelineTests(TestCase):
         result = json.loads(log.splitlines()[-1])
         run_dir = self.crate / "logs" / "pipelines" / run_id
         self.assertEqual(result["args"], [
-            f"--build={self.crate / 'bin' / 'custom' / 'Debug'}",
+            f"--build={self.crate / 'build' / 'custom' / 'Debug'}",
             str(run_dir / "test results.xml"), str(run_dir / "0.log"), "${BUILDCRATE_UNKNOWN}",
         ])
         for key, value in {
             "BUILDCRATE_SOURCE_DIR": str(self.source),
             "BUILDCRATE_CRATE_DIR": str(self.crate),
-            "BUILDCRATE_OUTPUT_DIR": str(self.crate / "bin"),
+            "BUILDCRATE_OUTPUT_DIR": str(self.crate / "build"),
             "BUILDCRATE_PROJECT": "example",
             "BUILDCRATE_PIPELINE": "variables",
             "BUILDCRATE_RUN_ID": run_id,
@@ -452,7 +454,7 @@ class PipelineTests(TestCase):
             "BUILDCRATE_STAGE_LOG": str(run_dir / "0.log"),
             "BUILDCRATE_KIT": "custom",
             "BUILDCRATE_VARIANT": "Debug",
-            "BUILDCRATE_BUILD_DIR": str(self.crate / "bin" / "custom" / "Debug"),
+            "BUILDCRATE_BUILD_DIR": str(self.crate / "build" / "custom" / "Debug"),
             "BUILDCRATE_C_COMPILER": sys.executable,
             "BUILDCRATE_CXX_COMPILER": sys.executable,
         }.items():

@@ -1,10 +1,11 @@
 {
-    "cmake.sourceDirectory": "/source/gamedev/buildcrate/example",
+    "cmake.sourceDirectory": "/home/brad/devel/gamedev/buildcrate/example",
     "python-envs.pythonProjects": [
         {
             "path": "buildctrl",
             "envManager": "ms-python.python:venv",
             "packageManager": "ms-python.python:pip"
         }
-    ]
+    ],
+    "python-envs.defaultEnvManager": "ms-python.python:venv"
 }

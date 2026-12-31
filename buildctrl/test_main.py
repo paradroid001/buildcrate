@@ -12,6 +12,7 @@ from .main import app
 from .projects import (
     _build_records,
     _build_records_lock,
+    _link_compile_commands,
     get_build_log,
     get_crates_root,
     get_project_snapshot,
@@ -199,6 +200,23 @@ class BuildctrlEndpointsTests(TestCase):
         self.assertIn("Rose Light", response.text)
         self.assertIn("Paper", response.text)
 
+    def test_dashboard_shows_host_attach_command(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict(os.environ, {
+                "CRATES_ROOT": str(Path(directory) / "crates"),
+                "BUILDCRATE_PROJECTS_ROOT": str(Path(directory) / "projects"),
+            }):
+                response = self.client.get("/dashboard/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(
+            "python3 buildctrl/container_setup.py attach buildcrate "
+            "--workspace-folder /projects/example",
+            response.text,
+        )
+        self.assertIn("Docker host", response.text)
+        self.assertIn("Dev Containers extension", response.text)
+
     def test_theme_assets_are_served(self) -> None:
         css = self.client.get("/static/themes.css")
         javascript = self.client.get("/static/themes.js")
@@ -293,10 +311,11 @@ class BuildctrlEndpointsTests(TestCase):
             project.mkdir(parents=True)
             crate = project_root / "crate"
             (crate / "conf").mkdir(parents=True)
-            (crate / "bin").mkdir()
+            (crate / "build").mkdir()
             (project / "CMakeLists.txt").write_text(
                 "cmake_minimum_required(VERSION 3.25)\n"
                 "project(sample LANGUAGES CXX)\n"
+                "set(CMAKE_EXPORT_COMPILE_COMMANDS ON)\n"
                 "add_executable(sample main.cpp)\n"
             )
             (project / "main.cpp").write_text(
@@ -330,8 +349,13 @@ class BuildctrlEndpointsTests(TestCase):
             self.assertEqual(update.status, "succeeded")
             self.assertTrue(
                 (
-                    crate / "bin" / kit / "Release" / "sample"
+                    crate / "build" / kit / "Release" / "sample"
                 ).is_file()
+            )
+            self.assertTrue((project / "compile_commands.json").is_symlink())
+            self.assertEqual(
+                (project / "compile_commands.json").resolve(),
+                (crate / "build" / kit / "Release" / "compile_commands.json").resolve(),
             )
             self.assertEqual(
                 snapshot.projects[0].configuration_directory,
@@ -343,6 +367,59 @@ class BuildctrlEndpointsTests(TestCase):
             )
             self.assertTrue((crate / "history.json").is_file())
             self.assertIsNone(invalid_job)
+
+    def test_compile_commands_link_updates_and_preserves_existing_files(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            source.mkdir()
+            project = root / "src"
+            project.symlink_to(source, target_is_directory=True)
+            first = root / "build" / "Debug"
+            second = root / "build" / "Release"
+            first.mkdir(parents=True)
+            second.mkdir(parents=True)
+            link = project / "compile_commands.json"
+
+            self.assertFalse(_link_compile_commands(project, first))
+            self.assertFalse(link.exists())
+            (first / "compile_commands.json").write_text("[]")
+            (second / "compile_commands.json").write_text("[]")
+            self.assertTrue(_link_compile_commands(project, first))
+            self.assertEqual(link.resolve(), first / "compile_commands.json")
+            self.assertTrue(_link_compile_commands(project, second))
+            self.assertEqual(link.resolve(), second / "compile_commands.json")
+            link.unlink()
+            link.write_text("user-owned")
+            with self.assertRaises(FileExistsError):
+                _link_compile_commands(project, first)
+            self.assertEqual(link.read_text(), "user-owned")
+
+    def test_build_logs_compile_commands_link_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / ".crates" / "sample" / "src"
+            project.mkdir(parents=True)
+            (project / "Makefile").write_text(
+                "all:\n"
+                '\tmkdir -p "$(BUILD_DIR)"\n'
+                '\tprintf "[]" > "$(BUILD_DIR)/compile_commands.json"\n'
+            )
+            existing = project / "compile_commands.json"
+            existing.write_text("user-owned")
+            with patch.dict(os.environ, {"BUILDCRATE_PROJECTS_ROOT": str(root)}):
+                kit = get_project_snapshot().projects[0].kits[0]
+                job = start_project_build("sample", kit, "Debug")
+                assert job is not None
+                for _ in range(200):
+                    update = get_build_log(job.id)
+                    assert update is not None
+                    if update.finished:
+                        break
+                    time.sleep(0.01)
+                self.assertEqual(update.status, "succeeded")
+                self.assertIn("Could not link source compile_commands.json", update.log)
+                self.assertEqual(existing.read_text(), "user-owned")
 
     def test_build_job_streams_log_until_completion(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -593,7 +670,7 @@ class BuildctrlEndpointsTests(TestCase):
                     storage_root.resolve(),
                 )
                 self.assertTrue(storage_root.is_dir())
-                for name in ("conf", "bin", "logs"):
+                for name in ("conf", "build", "logs"):
                     self.assertTrue((storage_root / name).is_dir())
                 self.assertTrue((storage_root / "history.json").is_file())
                 config = json.loads(
@@ -612,6 +689,10 @@ class BuildctrlEndpointsTests(TestCase):
                 self.assertEqual(
                     created.json()["source_directory"],
                     str(project_root / "src"),
+                )
+                self.assertEqual(
+                    created.json()["output_directory"],
+                    str(storage_root / "build"),
                 )
                 self.assertEqual(
                     self.client.get("/api/projects").json()["projects_root"],
@@ -735,3 +816,29 @@ class BuildctrlEndpointsTests(TestCase):
             params={"path": "../.."},
         )
         self.assertEqual(missing.status_code, 404)
+
+    def test_output_file_download_is_confined_to_build_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / ".crates" / "example"
+            (project / "src").mkdir(parents=True)
+            build = project / "crate" / "build" / "linux" / "Debug"
+            build.mkdir(parents=True)
+            executable = build / "example"
+            executable.write_bytes(b"binary output")
+            executable.chmod(0o751)
+            secret = root / "outside"
+            secret.write_text("outside")
+            (build / "escape").symlink_to(secret)
+            with patch.dict(os.environ, {"BUILDCRATE_PROJECTS_ROOT": str(root)}):
+                url = "/api/projects/example/outputs/file"
+                response = self.client.get(url, params={"path": "linux/Debug/example"})
+                escape = self.client.get(url, params={"path": "linux/Debug/escape"})
+                traversal = self.client.get(url, params={"path": "../../../../outside"})
+                directory_response = self.client.get(url, params={"path": "linux/Debug"})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.content, b"binary output")
+            self.assertEqual(response.headers["x-buildcrate-mode"], str(0o751))
+            self.assertEqual(escape.status_code, 404)
+            self.assertEqual(traversal.status_code, 404)
+            self.assertEqual(directory_response.status_code, 404)

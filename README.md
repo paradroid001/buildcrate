@@ -1,6 +1,15 @@
 ## BUILDCRATE
 A collection of build tools and a build dashboard
 
+## VS Code Buildcrate extension
+
+The [VS Code Buildcrate extension](vscode-buildcrate/) provides project, kit, variant, and build-target selectors, streamed builds, container Run/Debug actions, and separate local host execution from mounted or downloaded build outputs. See its README for development and configuration instructions.
+
+The extension runs on the desktop host, including in an attached container.
+After changing its source, run `bash .devcontainer/install-buildcrate-extension.sh`
+on the host and reload the VS Code window. The dev container's automatic
+installation does not update the host copy.
+
 ## Building the container
 ```
 cd <buildcrate directory>
@@ -35,6 +44,56 @@ The launcher uses the `buildcrate` image and publishes port 8000 on localhost. U
 `--image buildcrate-slim` to select the slim image; `CRATES_ROOT` can be set
 instead of passing `--crates-root`. The storage directory must already exist.
 The optional `--name` makes the container easy to identify for VS Code attachment.
+
+### Remote development over SSH
+
+Both images support opt-in, public-key-only SSH directly into the container.
+Rebuild the image, then start it on the remote Docker host, providing a readable
+file containing the **public** key(s) to authorize:
+
+```sh
+python3 buildctrl/container_setup.py run --crates-root /absolute/path/to/storage \
+  --image buildcrate-slim --name buildcrate \
+  --ssh-authorized-keys /absolute/path/to/authorized_keys \
+  --ssh-bind 0.0.0.0 --ssh-port 22 --http-bind 0.0.0.0
+```
+
+The host ports must be free. Without the bind options, HTTP listens only on
+`127.0.0.1:8000` and SSH, when enabled, on `127.0.0.1:2222`. SSH listens on
+port 22 inside the container; publishing host port 22 is optional. This
+requires Docker's default permission for a non-root process to bind that port.
+The authorized-keys file must be readable by the container's `buildcrate` user
+(UID 1000 by default). SSH host keys persist in
+`<storage>/.buildcrate-ssh/`; verify the public key's fingerprint through a
+trusted channel before accepting it:
+
+```sh
+ssh-keygen -lf /absolute/path/to/storage/.buildcrate-ssh/ssh_host_ed25519_key.pub
+```
+
+Install **Remote - SSH** and Buildcrate Tools in desktop VS Code. Use
+**Remote-SSH: Connect to Host...** to connect as `buildcrate` on the chosen
+SSH port, then open `/projects/<project>/src` to edit the mounted source.
+In desktop VS Code settings set `buildcrate.apiUrl` to
+`http://<remote-host>:8000`; HTTP connects directly, without an SSH tunnel.
+Select the Buildcrate project explicitly if automatic matching does not find it.
+**Run (Local)** uses a mounted output or downloads and runs a compatible build on the desktop;
+**Run (Remote)** runs it in the container's terminal. SSH sessions are
+headless by default. For **Debug (Remote)**, install the Microsoft C/C++
+extension in the remote container and build the Debug variant; GDB is included.
+Reload VS Code after installing a new version of Buildcrate Tools. Existing
+containers must be recreated from the rebuilt image. VS Code's remote server and
+extensions in the container's home directory must be reinstalled after a
+container is recreated.
+
+**Security:** SSH access grants the `buildcrate` user passwordless sudo inside
+the container. The HTTP API and dashboard have no authentication or TLS, and
+can execute commands; expose ports only on a trusted, firewalled network or
+VPN. Docker port publishing may bypass host firewall rules. Do not mount
+private SSH keys into the container.
+
+### Attaching to a local container
+
 To open an existing running container as a VS Code dev environment, use:
 
 ```sh
@@ -44,11 +103,47 @@ python3 buildctrl/container_setup.py attach buildcrate --workspace-folder /proje
 The container argument accepts a Docker container name or ID. Add
 `--reuse-window` to open it in the active VS Code window. The
 `--workspace-folder` argument selects an existing directory inside the container
-for VS Code to open:
+for VS Code to open (the default is `/projects`). When specified, it also creates
+`/workspaces/<directory-name>` as a symlink to that directory. An existing
+conflicting path is not replaced. Run this command on the Docker host with the
+`code` command and the VS Code Dev Containers extension installed:
 
 ```sh
 python3 buildctrl/container_setup.py attach buildcrate --workspace-folder /projects/example
 ```
+
+For Linux desktop graphics, opt in to the host display mounts when **creating**
+the standalone container:
+
+```sh
+python3 buildctrl/container_setup.py run --crates-root /absolute/path/to/storage --name buildcrate --x11
+# Or use --wayland, or both flags.
+python3 buildctrl/container_setup.py attach buildcrate --workspace-folder /projects/example --env DISPLAY
+```
+
+`--x11` mounts `/tmp/.X11-unix` and, if available, the host's `XAUTHORITY` file
+(or `~/.Xauthority`) read-only. It passes `DISPLAY` and the mounted authority
+path to the container. `--wayland` mounts the host `XDG_RUNTIME_DIR` at the
+same path and passes it and `WAYLAND_DISPLAY`; it requires a live socket.
+The container user must have permission to access the display socket and
+authorization file, usually requiring matching host/container UIDs. Remote X11
+displays and GPU device access may need additional host configuration.
+
+On `attach`, repeat `--env NAME` to copy a host value or `--env NAME=VALUE`
+to supply one explicitly. These values override the environment for the
+extension's **container** Run and Debug actions; they do not alter existing
+processes or other terminals. They are stored in the container at
+`/projects/.buildcrate-attach-environment.json` with owner-only permissions and
+remain until container removal or a later `attach --clear-env`. Specifying
+`--env` replaces the previously exported set. The container's remote VS Code
+user must be the same user that runs `docker exec`.
+
+Display forwarding gives container applications access to your desktop. In
+particular, mounting the entire Wayland runtime directory exposes its other
+sockets and files too, and X11 access can permit observation or control of
+other windows. Only enable it for trusted containers. Docker records
+container-creation environment variables in its configuration.
+
 The devcontainer initialization similarly uses host `CRATES_ROOT`, or prompts
 for a directory when available, and requires Docker Compose. It builds the slim
 image from this repository; use **Dev Containers: Rebuild Container** after
@@ -87,7 +182,12 @@ cd /workspaces/buildcrate
 python3 -c 'from buildctrl.projects import restore_projects; restore_projects()'
 ```
 
-`GET /api/projects` lists managed projects and their available kits and variants. Kit-to-compiler mappings are stored in `/crates/<project>/conf/kits.json` and recreated from detected defaults when absent. Automatically generated kit names include the detected compiler name and version. `GET /api/projects/<project>/options?kit=<kit>&variant=<variant>` configures the kit and variant and returns available CMake targets. `POST /api/projects/<project>/build` starts a background build with a kit, variant, and target. Build artifacts are stored under `/crates/<project>/bin/<kit>/<variant>`, logs under `/crates/<project>/logs`, and build history under `/crates/<project>/history.json`. Poll `GET /api/logs/<job>?offset=<bytes>` for incremental output and completion status.
+`GET /api/projects` lists managed projects and their available kits and variants. Kit-to-compiler mappings are stored in `/crates/<project>/conf/kits.json` and recreated from detected defaults when absent. Automatically generated kit names include the detected compiler name and version. `GET /api/projects/<project>/options?kit=<kit>&variant=<variant>` configures the kit and variant and returns available CMake targets. `POST /api/projects/<project>/build` starts a background build with a kit, variant, and target. Build artifacts are stored under `/crates/<project>/build/<kit>/<variant>`, logs under `/crates/<project>/logs`, and build history under `/crates/<project>/history.json`. Poll `GET /api/logs/<job>?offset=<bytes>` for incremental output and completion status.
+
+When a build directory contains `compile_commands.json`, Buildcrate links it from
+the project's source directory. Later builds update the symlink; an existing
+non-symlink is preserved and the build log reports the conflict. CMake projects
+can enable the file with `CMAKE_EXPORT_COMPILE_COMMANDS`.
 
 ### Project pipelines
 
@@ -148,11 +248,11 @@ as environment variables:
 
 | Variable | Value |
 | --- | --- |
-| `BUILDCRATE_SOURCE_DIR`, `BUILDCRATE_CRATE_DIR`, `BUILDCRATE_OUTPUT_DIR` | Source, crate, and crate `bin` directories |
+| `BUILDCRATE_SOURCE_DIR`, `BUILDCRATE_CRATE_DIR`, `BUILDCRATE_OUTPUT_DIR` | Source, crate, and crate `build` directories |
 | `BUILDCRATE_PROJECT`, `BUILDCRATE_PIPELINE`, `BUILDCRATE_RUN_ID` | Project and pipeline names and unique run ID |
 | `BUILDCRATE_RUN_DIR`, `BUILDCRATE_LOG_DIR` | Run directory and crate logs directory |
 | `BUILDCRATE_STAGE_INDEX`, `BUILDCRATE_STAGE_NAME`, `BUILDCRATE_STAGE_LOG` | Zero-based stage index, stage name, and captured log path |
-| `BUILDCRATE_KIT`, `BUILDCRATE_VARIANT`, `BUILDCRATE_BUILD_DIR` | Selected kit, variant, and `bin/<kit>/<variant>` |
+| `BUILDCRATE_KIT`, `BUILDCRATE_VARIANT`, `BUILDCRATE_BUILD_DIR` | Selected kit, variant, and `build/<kit>/<variant>` |
 | `BUILDCRATE_C_COMPILER`, `BUILDCRATE_CXX_COMPILER` | Compiler executables configured in the selected kit, if specified |
 
 The Pipeline and Build controls show the same kit and variant selections;
@@ -190,4 +290,4 @@ both write methods accept the definition JSON above. Poll
 `/<run-id>/stages/<index>/log?offset=<bytes>` for incremental
 stage output (indexes start at zero); use `next_offset` for the next request.
 
-`POST /api/projects` requires a name and source directory, for example `{"name":"example","source_directory":"/source/example"}`. It creates `/projects/example` and `/crates/example`, including `conf`, `bin`, `logs`, and `history.json`, links `/projects/example/src` to the selected source directory, and links `/projects/example/.crate` to persistent state. It also records the project name and container paths in the `projects` array in `buildcrate_config.json`. If a mount changes and the source link becomes invalid, the dashboard flags the project and allows a replacement source directory to be selected. `PATCH /api/projects/<project>/source` accepts `{"source_directory":"/source/new/path"}` and atomically updates the link. `DELETE /api/projects/<project>` removes the project links, config entry, and persistent state directory, while leaving the external source directory untouched.
+`POST /api/projects` requires a name and source directory, for example `{"name":"example","source_directory":"/source/example"}`. It creates `/projects/example` and `/crates/example`, including `conf`, `build`, `logs`, and `history.json`, links `/projects/example/src` to the selected source directory, and links `/projects/example/.crate` to persistent state. It also records the project name and container paths in the `projects` array in `buildcrate_config.json`. If a mount changes and the source link becomes invalid, the dashboard flags the project and allows a replacement source directory to be selected. `PATCH /api/projects/<project>/source` accepts `{"source_directory":"/source/new/path"}` and atomically updates the link. `DELETE /api/projects/<project>` removes the project links, config entry, and persistent state directory, while leaving the external source directory untouched.

@@ -1,10 +1,12 @@
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 from unittest.mock import patch
 
 from .container_setup import (
@@ -19,6 +21,85 @@ from .container_setup import (
 
 
 class ContainerSetupTests(unittest.TestCase):
+    def test_explicit_workspace_creates_idempotent_link_before_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "project with spaces"
+            source.mkdir()
+            workspace_root = root / "workspaces"
+            real_run = subprocess.run
+            commands = []
+
+            def run(command, **kwargs):
+                commands.append(command)
+                if command[:2] == ["docker", "inspect"]:
+                    return subprocess.CompletedProcess(command, 0, "/buildcrate\ttrue\n", "")
+                if command[:2] == ["docker", "exec"]:
+                    self.assertEqual(command[2:5], ["--user", "0", "buildcrate"])
+                    self.assertEqual(command[-2:], [str(source), f"/workspaces/{source.name}"])
+                    return real_run(
+                        [*command[5:-1], str(workspace_root / source.name)], **kwargs
+                    )
+                self.assertEqual(command[0], "code")
+                self.assertEqual((workspace_root / source.name).readlink(), source)
+                return subprocess.CompletedProcess(command, 0)
+
+            with patch("buildctrl.container_setup.subprocess.run", side_effect=run):
+                attach_container("buildcrate", f"{source}/")
+                attach_container("buildcrate", str(source))
+            self.assertEqual([command[1] for command in commands], [
+                "inspect", "exec", "--new-window", "inspect", "exec", "--new-window",
+            ])
+
+    def test_workspace_link_conflict_and_missing_source_stop_attach(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "project"
+            source.mkdir()
+            workspace_root = root / "workspaces"
+            workspace_root.mkdir()
+            (workspace_root / source.name).mkdir()
+            real_run = subprocess.run
+
+            def run(command, **kwargs):
+                if command[:2] == ["docker", "inspect"]:
+                    return subprocess.CompletedProcess(command, 0, "/buildcrate\ttrue\n", "")
+                self.assertEqual(command[:2], ["docker", "exec"])
+                return real_run([*command[5:-1], str(workspace_root / source.name)], **kwargs)
+
+            with patch("buildctrl.container_setup.subprocess.run", side_effect=run):
+                with self.assertRaisesRegex(ValueError, "Could not create workspace link"):
+                    attach_container("buildcrate", str(source))
+                with self.assertRaisesRegex(ValueError, "Workspace directory does not exist"):
+                    attach_container("buildcrate", str(root / "missing"))
+            self.assertTrue((workspace_root / source.name).is_dir())
+            self.assertFalse((workspace_root / source.name).is_symlink())
+
+    def test_explicit_workspace_root_is_rejected(self) -> None:
+        running = subprocess.CompletedProcess([], 0, "/buildcrate\ttrue\n", "")
+        with patch("buildctrl.container_setup.subprocess.run", return_value=running) as run:
+            with self.assertRaisesRegex(ValueError, "must have a directory name"):
+                attach_container("buildcrate", "/")
+        self.assertEqual(run.call_count, 1)
+
+    def test_workspace_already_under_workspaces_is_left_in_place(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "project"
+            source.mkdir()
+            real_run = subprocess.run
+
+            def run(command, **kwargs):
+                if command[:2] == ["docker", "inspect"]:
+                    return subprocess.CompletedProcess(command, 0, "/buildcrate\ttrue\n", "")
+                if command[:2] == ["docker", "exec"]:
+                    return real_run([*command[5:-2], str(source), str(source)], **kwargs)
+                return subprocess.CompletedProcess(command, 0)
+
+            with patch("buildctrl.container_setup.subprocess.run", side_effect=run):
+                attach_container("buildcrate", "/workspaces/project")
+            self.assertTrue(source.is_dir())
+            self.assertFalse(source.is_symlink())
+
     def test_attached_container_uri_encodes_vscode_remote_config(self) -> None:
         uri = attached_container_uri("buildcrate", "/workspaces/buildcrate")
         prefix = "vscode-remote://attached-container+"
@@ -28,21 +109,29 @@ class ContainerSetupTests(unittest.TestCase):
         self.assertEqual(
             config,
             {
-                "containerName": "buildcrate",
+                "containerName": "/buildcrate",
                 "settings": {},
                 "cwd": "/workspaces/buildcrate",
             },
         )
 
+    def test_attached_container_uri_normalizes_docker_name(self) -> None:
+        self.assertEqual(
+            attached_container_uri("buildcrate"),
+            attached_container_uri("/buildcrate"),
+        )
+        with self.assertRaisesRegex(ValueError, "Container name or ID is required"):
+            attached_container_uri("/")
+
     def test_attach_container_rejects_stopped_container_and_launches_running_one(
         self,
     ) -> None:
-        stopped = subprocess.CompletedProcess([], 0, "false\n", "")
+        stopped = subprocess.CompletedProcess([], 0, "/buildcrate\tfalse\n", "")
         with patch("buildctrl.container_setup.subprocess.run", return_value=stopped):
             with self.assertRaisesRegex(ValueError, "is not running"):
                 attach_container("buildcrate")
 
-        running = subprocess.CompletedProcess([], 0, "true\n", "")
+        running = subprocess.CompletedProcess([], 0, "/buildcrate\ttrue\n", "")
         launched = subprocess.CompletedProcess([], 0, "", "")
         with patch(
             "buildctrl.container_setup.subprocess.run",
@@ -51,16 +140,17 @@ class ContainerSetupTests(unittest.TestCase):
             attach_container("buildcrate", reuse_window=True)
         command = run.call_args_list[1].args[0]
         self.assertEqual(command[:2], ["code", "--reuse-window"])
-        self.assertTrue(command[2].startswith(
+        self.assertEqual(command[2], "--folder-uri")
+        self.assertTrue(command[3].startswith(
             "vscode-remote://attached-container+"
         ))
 
     def test_attach_container_opens_custom_internal_folder(self) -> None:
-        running = subprocess.CompletedProcess([], 0, "true\n", "")
+        running = subprocess.CompletedProcess([], 0, "/buildcrate\ttrue\n", "")
         launched = subprocess.CompletedProcess([], 0, "", "")
         with patch(
             "buildctrl.container_setup.subprocess.run",
-            side_effect=[running, launched],
+            side_effect=[running, launched, launched],
         ) as run:
             attach_container(
                 "buildcrate",
@@ -68,14 +158,103 @@ class ContainerSetupTests(unittest.TestCase):
                 reuse_window=True,
             )
 
-        command = run.call_args_list[1].args[0]
-        uri = command[2]
+        command = run.call_args_list[2].args[0]
+        self.assertEqual(command[2], "--folder-uri")
+        uri = command[3]
         self.assertTrue(uri.endswith("/projects/example"))
         encoded = uri.removeprefix(
             "vscode-remote://attached-container+"
         ).removesuffix("/projects/example")
         config = json.loads(bytes.fromhex(encoded))
         self.assertEqual(config["cwd"], "/projects/example")
+
+    def test_attach_resolves_container_id_and_escapes_workspace_path(self) -> None:
+        running = subprocess.CompletedProcess([], 0, "/buildcrate\ttrue\n", "")
+        with patch(
+            "buildctrl.container_setup.subprocess.run",
+            side_effect=[
+                running,
+                subprocess.CompletedProcess([], 0),
+                subprocess.CompletedProcess([], 0),
+            ],
+        ) as run:
+            attach_container("abc123", "/projects/a #1?%")
+
+        command = run.call_args_list[2].args[0]
+        self.assertEqual(
+            run.call_args_list[0].args[0],
+            ["docker", "inspect", "--format", "{{.Name}}\t{{.State.Running}}", "abc123"],
+        )
+        self.assertEqual(command[:3], ["code", "--new-window", "--folder-uri"])
+        uri = urlsplit(command[3])
+        self.assertEqual(unquote(uri.path), "/projects/a #1?%")
+        self.assertEqual((uri.query, uri.fragment), ("", ""))
+        config = json.loads(bytes.fromhex(uri.netloc.removeprefix("attached-container+")))
+        self.assertEqual(config["containerName"], "/buildcrate")
+
+    def test_attach_defaults_to_projects_folder(self) -> None:
+        running = subprocess.CompletedProcess([], 0, "/buildcrate\ttrue\n", "")
+        with patch(
+            "buildctrl.container_setup.subprocess.run",
+            side_effect=[running, subprocess.CompletedProcess([], 0)],
+        ) as run:
+            with patch.object(sys, "argv", ["setup", "attach", "buildcrate"]):
+                self.assertEqual(main(), 0)
+        self.assertTrue(run.call_args_list[1].args[0][-1].endswith("/projects"))
+
+    def test_attach_reports_invalid_inspection_and_vscode_failure(self) -> None:
+        with patch(
+            "buildctrl.container_setup.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 1, "", "permission denied"),
+        ):
+            with self.assertRaisesRegex(ValueError, "Could not inspect container.*permission denied"):
+                attach_container("buildcrate")
+
+        with patch(
+            "buildctrl.container_setup.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 0, "unexpected\n", ""),
+        ):
+            with self.assertRaisesRegex(ValueError, "Unexpected Docker inspection output"):
+                attach_container("buildcrate")
+
+        with patch(
+            "buildctrl.container_setup.subprocess.run",
+            side_effect=[
+                subprocess.CompletedProcess([], 0, "/buildcrate\ttrue\n", ""),
+                subprocess.CalledProcessError(2, "code"),
+            ],
+        ):
+            with self.assertRaisesRegex(ValueError, "VS Code exited with status 2"):
+                attach_container("buildcrate")
+
+    def test_attach_cli_passes_folder_uri_to_vscode(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            docker = root / "docker"
+            docker.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = inspect ]; then printf '/buildcrate\\ttrue\\n'; fi\n"
+            )
+            docker.chmod(0o755)
+            code = root / "code"
+            code.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
+            code.chmod(0o755)
+            result = subprocess.run(
+                [sys.executable, "-m", "buildctrl.container_setup", "attach",
+                 "abc123", "--workspace-folder", "/projects/a #1"],
+                env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}"},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            window, option, uri = result.stdout.splitlines()
+            self.assertEqual((window, option), ("--new-window", "--folder-uri"))
+            parsed = urlsplit(uri)
+            self.assertEqual(unquote(parsed.path), "/projects/a #1")
+            config = json.loads(
+                bytes.fromhex(parsed.netloc.removeprefix("attached-container+"))
+            )
+            self.assertEqual(config["containerName"], "/buildcrate")
 
     def test_devcontainer_and_launcher_use_same_mounts(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -151,6 +330,168 @@ class ContainerSetupTests(unittest.TestCase):
                 ["run", "--rm", "-p", "127.0.0.1:8000:8000", "--volume", f"{crates}:/crates",
                  "--volume", f"{source}:/source/source", "buildcrate-slim"],
             )
+
+    def test_remote_ssh_and_http_are_explicitly_published(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            keys = Path(directory) / "authorized_keys"
+            keys.write_text("ssh-ed25519 AAAA example\n")
+            with patch.object(sys, "argv", [
+                "setup", "run", "--crates-root", directory,
+                "--http-bind", "0.0.0.0", "--ssh-authorized-keys", str(keys),
+                "--ssh-bind", "0.0.0.0", "--ssh-port", "22",
+            ]), patch("os.execvp") as execute:
+                self.assertEqual(main(), 0)
+            command = execute.call_args.args[1]
+            self.assertIn("0.0.0.0:8000:8000", command)
+            self.assertIn("0.0.0.0:22:22", command)
+            self.assertIn(f"{keys}:/run/buildcrate-authorized-keys:ro", command)
+            self.assertIn("BUILDCRATE_SSH=1", command)
+
+            with patch.object(sys, "argv", [
+                "setup", "run", "--crates-root", directory, "--ssh-authorized-keys", str(keys),
+            ]), patch("os.execvp") as execute:
+                self.assertEqual(main(), 0)
+            self.assertIn("127.0.0.1:2222:22", execute.call_args.args[1])
+
+    def test_remote_ssh_rejects_bad_options_and_private_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            keys = Path(directory) / "keys"
+            keys.write_text("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+            cases = [
+                ["--ssh-bind", "0.0.0.0"],
+                ["--ssh-port", "22"],
+                ["--ssh-authorized-keys", str(keys)],
+                ["--http-bind", "not-an-address"],
+            ]
+            for arguments in cases:
+                with self.subTest(arguments=arguments), patch.object(sys, "argv", [
+                    "setup", "run", "--crates-root", directory, *arguments,
+                ]), patch("os.execvp") as execute:
+                    self.assertEqual(main(), 1)
+                    execute.assert_not_called()
+            keys.write_text("ssh-ed25519 AAAA example\n")
+            with patch.object(sys, "argv", [
+                "setup", "run", "--crates-root", directory,
+                "--ssh-authorized-keys", str(keys), "--ssh-port", "65536",
+            ]), patch("os.execvp") as execute:
+                self.assertEqual(main(), 1)
+                execute.assert_not_called()
+
+    def test_wayland_launcher_mounts_runtime_and_exports_display(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            crates = root / "crates"
+            runtime = root / "runtime"
+            crates.mkdir()
+            runtime.mkdir()
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(str(runtime / "wayland-7"))
+                with patch.dict(os.environ, {
+                    "XDG_RUNTIME_DIR": str(runtime), "WAYLAND_DISPLAY": "wayland-7",
+                }), patch.object(sys, "argv", [
+                    "setup", "run", "--crates-root", str(crates), "--wayland",
+                ]), patch("os.execvp") as execute:
+                    self.assertEqual(main(), 0)
+                command = execute.call_args.args[1]
+                self.assertIn(f"{runtime}:{runtime}", command)
+                self.assertIn(f"XDG_RUNTIME_DIR={runtime}", command)
+                self.assertIn("WAYLAND_DISPLAY=wayland-7", command)
+
+    def test_display_forwarding_is_opt_in_and_rejects_missing_wayland_socket(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict(os.environ, {
+                "XDG_RUNTIME_DIR": directory, "WAYLAND_DISPLAY": "missing",
+            }), patch.object(sys, "argv", [
+                "setup", "run", "--crates-root", directory, "--wayland",
+            ]), patch("os.execvp") as execute:
+                self.assertEqual(main(), 1)
+                execute.assert_not_called()
+
+    def test_x11_launcher_mounts_socket_and_read_only_authority(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            authority = root / "xauth"
+            authority.write_text("test")
+            original_is_dir = Path.is_dir
+            def is_dir(path):
+                return path == Path("/tmp/.X11-unix") or original_is_dir(path)
+            with patch.dict(os.environ, {"DISPLAY": ":3", "XAUTHORITY": str(authority)}), \
+                 patch.object(Path, "is_dir", is_dir), \
+                 patch.object(sys, "argv", ["setup", "run", "--crates-root", directory, "--x11"]), \
+                 patch("os.execvp") as execute:
+                self.assertEqual(main(), 0)
+            command = execute.call_args.args[1]
+            self.assertIn("/tmp/.X11-unix:/tmp/.X11-unix", command)
+            self.assertIn(f"{authority}:{authority}:ro", command)
+            self.assertIn("DISPLAY=:3", command)
+            self.assertIn(f"XAUTHORITY={authority}", command)
+
+    def test_x11_rejects_missing_explicit_authority(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            original_is_dir = Path.is_dir
+            def is_dir(path):
+                return path == Path("/tmp/.X11-unix") or original_is_dir(path)
+            with patch.dict(os.environ, {"DISPLAY": ":0", "XAUTHORITY": f"{directory}/missing"}), \
+                 patch.object(Path, "is_dir", is_dir), \
+                 patch.object(sys, "argv", ["setup", "run", "--crates-root", directory, "--x11"]), \
+                 patch("os.execvp") as execute:
+                self.assertEqual(main(), 1)
+                execute.assert_not_called()
+
+    def test_attach_exports_variables_over_stdin_and_clears_them(self) -> None:
+        running = subprocess.CompletedProcess([], 0, "/buildcrate\ttrue\n", "")
+        success = subprocess.CompletedProcess([], 0, "", "")
+        with patch.dict(os.environ, {"DISPLAY": ":5"}), \
+             patch.object(sys, "argv", ["setup", "attach", "buildcrate", "--env", "DISPLAY", "--env", "TEST=a=b"]), \
+             patch("buildctrl.container_setup.subprocess.run", side_effect=[running, success, success]) as run:
+            self.assertEqual(main(), 0)
+        invocation = run.call_args_list[1]
+        self.assertEqual(invocation.args[0][:4], ["docker", "exec", "-i", "buildcrate"])
+        self.assertEqual(json.loads(invocation.kwargs["input"]), {"DISPLAY": ":5", "TEST": "a=b"})
+        self.assertNotIn(":5", str(invocation.args))
+
+        with patch.object(sys, "argv", ["setup", "attach", "buildcrate", "--clear-env"]), \
+             patch("buildctrl.container_setup.subprocess.run", side_effect=[running, success, success]) as run:
+            self.assertEqual(main(), 0)
+        self.assertEqual(json.loads(run.call_args_list[1].kwargs["input"]), {})
+
+    def test_attach_rejects_invalid_or_unset_variables(self) -> None:
+        for value in ("BAD-NAME=1", "BUILDCRATE_VARIABLE_NOT_SET"):
+            with self.subTest(value=value), patch.dict(os.environ, {}, clear=True), \
+                 patch.object(sys, "argv", ["setup", "attach", "buildcrate", "--env", value]), \
+                 patch("buildctrl.container_setup.subprocess.run") as run:
+                self.assertEqual(main(), 1)
+                run.assert_not_called()
+
+    def test_attach_environment_file_is_private_and_replaced(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / ".buildcrate-attach-environment.json"
+            real_run = subprocess.run
+
+            def run(command, **kwargs):
+                if command[:2] == ["docker", "inspect"]:
+                    return subprocess.CompletedProcess(command, 0, "/buildcrate\ttrue\n", "")
+                if command[:3] == ["docker", "exec", "-i"]:
+                    script = command[-1].replace('directory = "/projects"', f"directory = {directory!r}")
+                    return real_run([sys.executable, "-c", script], **kwargs)
+                return subprocess.CompletedProcess(command, 0)
+
+            with patch("buildctrl.container_setup.subprocess.run", side_effect=run):
+                attach_container("buildcrate", environment={"DISPLAY": ":1"})
+                self.assertEqual(json.loads(target.read_text()), {"DISPLAY": ":1"})
+                self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+                attach_container("buildcrate", environment={})
+                self.assertEqual(json.loads(target.read_text()), {})
+                self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+
+    def test_attach_stops_if_export_fails(self) -> None:
+        with patch("buildctrl.container_setup.subprocess.run", side_effect=[
+            subprocess.CompletedProcess([], 0, "/buildcrate\ttrue\n", ""),
+            subprocess.CompletedProcess([], 1, "", "permission denied"),
+        ]) as run:
+            with self.assertRaisesRegex(ValueError, "Could not export attach environment.*permission denied"):
+                attach_container("buildcrate", environment={"DISPLAY": ":1"})
+            self.assertEqual(run.call_count, 2)
 
     def test_relaunch_reads_changed_mounts_without_building_an_image(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

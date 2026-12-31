@@ -100,6 +100,8 @@ RUN apt-get update \
         make \
         mesa-common-dev \
         mingw-w64 \
+        openssh-server \
+        procps \
         python3 \
         sudo \
         valgrind \
@@ -120,6 +122,8 @@ RUN apt-get update \
     && echo "${BUILD_USER} ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers \
     && echo "${BUILD_USER}:${BUILD_USER_PWD}" | chpasswd \
     && mkdir -p /projects /crates /source \
+    && mkdir -p /run/sshd \
+    && rm -f /etc/ssh/ssh_host_* \
     && chown -R "${BUILD_USER}:${BUILD_USER}" /projects /crates /source
 
 COPY --from=toolchains /opt/cmake /opt/cmake
@@ -129,6 +133,8 @@ COPY --from=toolchains --chown=${BUILD_USER}:${BUILD_USER} /opt/emsdk /opt/emsdk
 COPY --from=toolchains /opt/buildctrl-venv /opt/buildctrl-venv
 COPY --chown=${BUILD_USER}:${BUILD_USER} ./buildctrl/ /buildctrl/
 COPY --chmod=755 ./docker/entrypoint.sh /usr/local/bin/buildcrate-entrypoint
+COPY --chmod=644 ./docker/sshd_config /etc/ssh/buildcrate_sshd_config
+COPY --chmod=644 ./docker/buildcrate-profile.sh /etc/profile.d/buildcrate.sh
 
 RUN ln -s /opt/emsdk "/home/${BUILD_USER}/emsdk" \
     && ln -s /opt/emsdk "/home/${BUILD_USER}/emsdk-${EMSDK_VERSION}" \

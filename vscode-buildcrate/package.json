@@ -1,0 +1,171 @@
+{
+  "name": "buildcrate-tools",
+  "displayName": "Buildcrate Tools",
+  "description": "Select Buildcrate kits and variants, build projects, and run build outputs from VS Code.",
+  "version": "0.1.0",
+  "publisher": "myriad",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/paradroid001/Myriad.git",
+    "directory": "vscode-buildcrate"
+  },
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "buildcrate",
+    "cmake",
+    "build"
+  ],
+  "activationEvents": [
+    "workspaceContains:**/CMakeLists.txt"
+  ],
+  "main": "./dist/extension.js",
+  "extensionKind": ["ui"],
+  "contributes": {
+    "commands": [
+      {
+        "command": "buildcrate.refresh",
+        "title": "Buildcrate: Refresh",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "buildcrate.selectProject",
+        "title": "Buildcrate: Select Project"
+      },
+      {
+        "command": "buildcrate.selectKit",
+        "title": "Buildcrate: Select Kit"
+      },
+      {
+        "command": "buildcrate.selectVariant",
+        "title": "Buildcrate: Select Variant"
+      },
+      {
+        "command": "buildcrate.selectTarget",
+        "title": "Buildcrate: Select Build Target"
+      },
+      {
+        "command": "buildcrate.build",
+        "title": "Buildcrate: Build",
+        "icon": "$(tools)"
+      },
+      {
+        "command": "buildcrate.run",
+        "title": "Buildcrate: Run Build Output in Container",
+        "icon": "$(play)"
+      },
+      {
+        "command": "buildcrate.runLocal",
+        "title": "Buildcrate: Run Build Output Locally",
+        "icon": "$(play)"
+      },
+      {
+        "command": "buildcrate.debugLocal",
+        "title": "Buildcrate: Debug Build Output Locally",
+        "icon": "$(debug-alt)"
+      },
+      {
+        "command": "buildcrate.debug",
+        "title": "Buildcrate: Debug Build Output in Container",
+        "icon": "$(debug-alt)"
+      }
+    ],
+    "configuration": {
+      "title": "Buildcrate",
+      "properties": {
+        "buildcrate.apiUrl": {
+          "type": "string",
+          "format": "uri",
+          "default": "http://127.0.0.1:8000",
+          "description": "Base URL of the Buildcrate HTTP API."
+        },
+        "buildcrate.project": {
+          "type": "string",
+          "default": "",
+          "description": "Buildcrate project name. Leave empty to match the workspace automatically."
+        },
+        "buildcrate.kit": {
+          "type": "string",
+          "default": "",
+          "description": "Active Buildcrate kit. The value is normally managed by the Select Kit command."
+        },
+        "buildcrate.variant": {
+          "type": "string",
+          "enum": [
+            "",
+            "Debug",
+            "Release",
+            "RelWithDebInfo",
+            "MinSizeRel"
+          ],
+          "default": "",
+          "description": "Active Buildcrate build variant."
+        },
+        "buildcrate.target": {
+          "type": "string",
+          "default": "all",
+          "description": "CMake build target."
+        },
+        "buildcrate.outputRoot": {
+          "type": "string",
+          "default": "",
+          "description": "Optional container path to the Buildcrate project output directory. Leave empty to use the output directory reported by the API."
+        },
+        "buildcrate.localOutputRoot": {
+          "type": "string",
+          "default": "",
+          "description": "Host path to the project's mounted Buildcrate output directory. Leave empty to try the API-reported path, then download the selected build."
+        },
+        "buildcrate.runArguments": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Arguments passed to the selected build output."
+        },
+        "buildcrate.pollIntervalMs": {
+          "type": "number",
+          "minimum": 100,
+          "maximum": 5000,
+          "default": 500,
+          "description": "Interval used while polling build logs."
+        }
+      }
+    },
+    "menus": {
+      "editor/title": [
+        {
+          "command": "buildcrate.run",
+          "group": "navigation@1",
+          "when": "resourceExtname =~ /\\.(c|cc|cpp|cxx|h|hpp|cmake|txt)$/"
+        },
+        {
+          "command": "buildcrate.runLocal",
+          "group": "navigation@2",
+          "when": "resourceExtname =~ /\\.(c|cc|cpp|cxx|h|hpp|cmake|txt)$/"
+        },
+        {
+          "command": "buildcrate.debug",
+          "group": "navigation@3"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -watch -p .",
+    "test": "npm run compile && node --test dist/test/*.test.js",
+    "vscode:prepublish": "npm run compile"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "1.95.0",
+    "typescript": "latest"
+  }
+}

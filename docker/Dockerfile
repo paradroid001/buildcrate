@@ -53,6 +53,8 @@ RUN apt-get update && \
     gdb \
     make \
     mingw-w64 \
+    openssh-server \
+    procps \
     valgrind \
 # LIBRARIES
     libx11-dev \
@@ -61,6 +63,7 @@ RUN apt-get update && \
     xorg-dev \
     graphviz \
     && rm -rf /var/lib/apt/lists/* \
+    && rm -f /etc/ssh/ssh_host_* \
     && wget https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.sh -O /tmp/cmake-install.sh \
     && chmod +x /tmp/cmake-install.sh \
     && mkdir /opt/cmake \
@@ -90,6 +93,7 @@ RUN useradd -u 1000 -g ${BUILD_USER} -ms /bin/bash ${BUILD_USER} && \
     usermod -aG sudo ${BUILD_USER}
 
 RUN mkdir -p /projects /crates /source && chown -R ${BUILD_USER}:${BUILD_USER} /projects /crates /source
+RUN mkdir -p /run/sshd
 ENV BUILDCTRL_FASTAPI_MODE=dev \
     BUILDCRATE_PROJECTS_ROOT=/projects \
     BUILDCRATE_SOURCE_ROOT=/source \
@@ -99,6 +103,8 @@ ENV BUILDCTRL_FASTAPI_MODE=dev \
 # Copy and install dependencies first to leverage Docker layer caching
 COPY --chown=${BUILD_USER}:${BUILD_USER} ./buildctrl/ /buildctrl/
 COPY --chmod=755 ./docker/entrypoint.sh /usr/local/bin/buildcrate-entrypoint
+COPY --chmod=644 ./docker/sshd_config /etc/ssh/buildcrate_sshd_config
+COPY --chmod=644 ./docker/buildcrate-profile.sh /etc/profile.d/buildcrate.sh
 RUN pip install --no-cache-dir --upgrade -r /buildctrl/requirements.txt
 
 USER ${BUILD_USER}

@@ -7,7 +7,7 @@
   <link rel="stylesheet" href="/static/themes.css?v=2">
   <style>
     body { margin: 0; }
-    main { max-width: 900px; margin: 0 auto; padding: 2rem; }
+    main { padding: 2rem; }
     a { color: var(--accent); }
     button { cursor: pointer; padding: .55rem .8rem; }
     code { font-family: ui-monospace, monospace; color: var(--muted); overflow-wrap: anywhere; }
@@ -243,7 +243,7 @@
         <label>Kit
           <select class="pipeline-kit">
             {% for kit in project.kits %}
-            <option value="{{ kit }}">{{ kit | title }}</option>
+            <option value="{{ kit }}">{{ kit }}</option>
             {% endfor %}
           </select>
         </label>
@@ -323,7 +323,7 @@
           not interpreted by a shell. Recognized <code>${BUILDCRATE_...}</code> placeholders expand within each
           argument; their values are also exported as environment variables.</p>
         <ul>
-          <li><code>BUILDCRATE_SOURCE_DIR</code>, <code>BUILDCRATE_CRATE_DIR</code>, <code>BUILDCRATE_OUTPUT_DIR</code>: source, crate and crate bin directories.</li>
+          <li><code>BUILDCRATE_SOURCE_DIR</code>, <code>BUILDCRATE_CRATE_DIR</code>, <code>BUILDCRATE_OUTPUT_DIR</code>: source, crate and crate build directories.</li>
           <li><code>BUILDCRATE_PROJECT</code>, <code>BUILDCRATE_PIPELINE</code>, <code>BUILDCRATE_RUN_ID</code>: project, pipeline and run identifiers.</li>
           <li><code>BUILDCRATE_RUN_DIR</code>, <code>BUILDCRATE_LOG_DIR</code>: run and crate logs directories.</li>
           <li><code>BUILDCRATE_STAGE_INDEX</code>, <code>BUILDCRATE_STAGE_NAME</code>, <code>BUILDCRATE_STAGE_LOG</code>: zero-based stage index, name and captured log path.</li>
@@ -350,7 +350,7 @@
         <label>Kit
           <select class="kit">
             {% for kit in project.kits %}
-            <option value="{{ kit }}">{{ kit | title }}</option>
+            <option value="{{ kit }}">{{ kit }}</option>
             {% endfor %}
           </select>
         </label>

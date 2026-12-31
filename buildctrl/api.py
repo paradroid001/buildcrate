@@ -1,4 +1,5 @@
 from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi.responses import FileResponse
 
 from .pipelines import (
     PipelineDefinition,
@@ -34,6 +35,7 @@ from .projects import (
     get_directory_listing,
     get_build_log,
     get_output_listing,
+    get_output_file,
     add_mount,
     get_mounts,
     get_project_build_options,
@@ -303,3 +305,15 @@ def read_project_outputs(name: str, path: str = "") -> OutputListing:
     if listing is None:
         raise HTTPException(status_code=404, detail="Output directory not found")
     return listing
+
+
+@router.get("/projects/{name}/outputs/file", response_class=FileResponse)
+def read_project_output_file(name: str, path: str) -> FileResponse:
+    file = get_output_file(name, path)
+    if file is None:
+        raise HTTPException(status_code=404, detail="Output file not found")
+    return FileResponse(
+        file,
+        media_type="application/octet-stream",
+        headers={"X-Buildcrate-Mode": str(file.stat().st_mode & 0o777)},
+    )

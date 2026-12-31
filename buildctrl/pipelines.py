@@ -199,7 +199,7 @@ def get_pipeline_suggestions(
     if variant not in _available_variants(build_system):
         raise ValueError("Invalid variant")
 
-    crate_output = _project_crate(project) / "bin"
+    crate_output = _project_crate(project) / "build"
     build_directory = crate_output / selection.kit / selection.variant
     configure_commands = _commands_for(
         build_system or "", project, build_directory, selected_kit,
@@ -314,7 +314,7 @@ def _execute(
     env.update({
         "BUILDCRATE_SOURCE_DIR": str(project),
         "BUILDCRATE_CRATE_DIR": str(crate),
-        "BUILDCRATE_OUTPUT_DIR": str(crate / "bin"),
+        "BUILDCRATE_OUTPUT_DIR": str(crate / "build"),
         "BUILDCRATE_PROJECT": record.run.project,
         "BUILDCRATE_PIPELINE": record.run.pipeline,
         "BUILDCRATE_RUN_ID": record.run.id,
@@ -325,7 +325,7 @@ def _execute(
         env.update({
             "BUILDCRATE_KIT": kit.name,
             "BUILDCRATE_VARIANT": variant,
-            "BUILDCRATE_BUILD_DIR": str(crate / "bin" / kit.name / variant),
+            "BUILDCRATE_BUILD_DIR": str(crate / "build" / kit.name / variant),
         })
         if kit.c_compiler:
             env["BUILDCRATE_C_COMPILER"] = kit.c_compiler

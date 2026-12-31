@@ -177,6 +177,7 @@ _build_records: dict[str, _BuildRecord] = {}
 _build_records_lock = threading.Lock()
 _project_management_lock = threading.Lock()
 _history_lock = threading.Lock()
+_compile_commands_lock = threading.Lock()
 
 
 def get_projects_root() -> Path:
@@ -505,7 +506,7 @@ def create_project(
         storage_link = project_root / ".crate"
         crate = storage_root
         conf = crate / "conf"
-        output = crate / "bin"
+        output = crate / "build"
         logs = crate / "logs"
         try:
             crate.mkdir(parents=True)
@@ -801,7 +802,7 @@ def get_project_snapshot() -> ProjectSnapshot:
         )
         crate = _project_crate(source)
         configuration = crate / "conf"
-        output = crate / "bin"
+        output = crate / "build"
         build_system = _build_system(source) if source_available else None
         if not source_available:
             kits = []
@@ -960,6 +961,25 @@ def _append_log(record: _BuildRecord, text: str) -> None:
         )
 
 
+def _link_compile_commands(project: Path, output: Path) -> bool:
+    database = output / "compile_commands.json"
+    if not database.is_file():
+        return False
+    link = project / "compile_commands.json"
+    target = database.resolve()
+    with _compile_commands_lock:
+        if link.is_symlink():
+            temporary = link.with_name(f".compile_commands.{uuid.uuid4().hex}.tmp")
+            temporary.symlink_to(target)
+            try:
+                temporary.replace(link)
+            finally:
+                temporary.unlink(missing_ok=True)
+        else:
+            link.symlink_to(target)
+    return True
+
+
 def _run_job(record: _BuildRecord) -> None:
     with record.lock:
         record.job.status = "running"
@@ -1027,6 +1047,12 @@ def _run_job(record: _BuildRecord) -> None:
                             f"{record.job.id}-tests.xml"
                         ),
                     ))
+
+    try:
+        if _link_compile_commands(record.project_directory, record.output_directory):
+            _append_log(record, "Updated source compile_commands.json symlink.\n")
+    except OSError as exc:
+        _append_log(record, f"Could not link source compile_commands.json: {exc}\n")
 
     with record.lock:
         record.job.return_code = return_code
@@ -1106,7 +1132,7 @@ def start_project_build(
     crate = _project_crate(project)
     logs = crate / "logs"
     logs.mkdir(parents=True, exist_ok=True)
-    output = crate / "bin" / kit / variant
+    output = crate / "build" / kit / variant
     output.mkdir(parents=True, exist_ok=True)
     build_system = _build_system(project)
     kit_definition = next(
@@ -1220,7 +1246,7 @@ def get_project_build_options(
     error = None
     if build_system == "cmake" and selected_kit and selected_variant:
         output = (
-            _project_crate(project) / "bin" / selected_kit / selected_variant
+            _project_crate(project) / "build" / selected_kit / selected_variant
         )
         output.mkdir(parents=True, exist_ok=True)
         commands = _commands_for(
@@ -1286,7 +1312,7 @@ def get_output_listing(project_name: str, relative_path: str = "") -> OutputList
     project = _resolve_project(project_name)
     if project is None:
         return None
-    project_output = (_project_crate(project) / "bin").resolve()
+    project_output = (_project_crate(project) / "build").resolve()
     requested = (project_output / relative_path).resolve()
     if requested != project_output and project_output not in requested.parents:
         return None
@@ -1308,6 +1334,17 @@ def get_output_listing(project_name: str, relative_path: str = "") -> OutputList
         path=str(requested.relative_to(project_output)),
         entries=entries,
     )
+
+
+def get_output_file(project_name: str, relative_path: str) -> Path | None:
+    project = _resolve_project(project_name)
+    if project is None:
+        return None
+    root = (_project_crate(project) / "build").resolve()
+    file = (root / relative_path).resolve()
+    if root not in file.parents or not file.is_file():
+        return None
+    return file
 
 
 def get_build_log(build_id: str, offset: int = 0) -> BuildLog | None:

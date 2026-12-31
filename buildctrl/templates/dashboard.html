@@ -7,7 +7,7 @@
   <link rel="stylesheet" href="/static/themes.css?v=2">
   <style>
     body { margin: 0; }
-    main { max-width: 1100px; margin: 0 auto; padding: 2rem; }
+    main { padding: 2rem; }
     header { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
     h1 { margin-bottom: .25rem; }
     button { cursor: pointer; padding: .55rem .8rem; }
@@ -22,6 +22,7 @@
     li > div { display: flex; justify-content: space-between; gap: 1rem; }
     li p { margin: .4rem 0; overflow-wrap: anywhere; }
     .command, code { font-family: ui-monospace, monospace; color: var(--muted); }
+    .attach-command { overflow-x: auto; }
     .project { padding: 1rem; border-left-color: var(--accent-soft); }
     .project button { margin-top: .75rem; }
     .project-heading { align-items: center; }
@@ -73,6 +74,12 @@
     <div class="system">
       <strong>{{ snapshot.hostname }}</strong>
       <span> / {{ snapshot.platform }} / {{ snapshot.architecture }}</span>
+    </div>
+    <h2>Attach VS Code</h2>
+    <div class="system">
+      <p>From the Buildcrate repository on the Docker host, run:</p>
+      <pre class="attach-command"><code>python3 buildctrl/container_setup.py attach buildcrate --workspace-folder /projects/example</code></pre>
+      <p>Replace <code>buildcrate</code> with the running container's name or ID and <code>/projects/example</code> with the directory to open inside it. VS Code, its <code>code</code> command, and the Dev Containers extension are required on the host.</p>
     </div>
     <h2>Source mounts</h2>
     <div class="system">

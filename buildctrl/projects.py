@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import os
 import json
+import logging
 import re
 import shutil
+import sqlite3
 import subprocess
+import tempfile
 import threading
 import uuid
 import xml.etree.ElementTree as ET
+import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,7 +19,10 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from .build_queue import QueueEntry, get_build_queue
 
+
+logger = logging.getLogger(__name__)
 DEFAULT_PROJECTS_ROOT = Path("/projects")
 BUILD_TIMEOUT_SECONDS = 120
 
@@ -31,6 +38,9 @@ class ProjectStatus(BaseModel):
     buildable: bool
     kits: list[str]
     variants: list[str]
+    git_branch: str | None = None
+    git_commit: str | None = None
+    git_dirty: bool = False
     configuration_error: str | None = None
 
 
@@ -100,6 +110,10 @@ class BuildHistoryEntry(BaseModel):
     finished_at: datetime
     duration_seconds: float
     tests: TestSummary | None = None
+    git_branch: str | None = None
+    git_commit: str | None = None
+    files_built: int | None = None
+    objects_built: int | None = None
 
 
 class BuildHistory(BaseModel):
@@ -114,7 +128,7 @@ class BuildJob(BaseModel):
     variant: str
     target: str
     run_tests: bool = False
-    status: Literal["queued", "running", "succeeded", "failed"]
+    status: Literal["queued", "running", "succeeded", "failed", "interrupted"]
     output_directory: str
     commands: list[list[str]]
     return_code: int | None
@@ -124,7 +138,7 @@ class BuildJob(BaseModel):
 
 class BuildLog(BaseModel):
     id: str
-    status: Literal["queued", "running", "succeeded", "failed"]
+    status: Literal["queued", "running", "succeeded", "failed", "interrupted"]
     log: str
     offset: int
     next_offset: int
@@ -170,7 +184,13 @@ class _BuildRecord:
     output_directory: Path
     build_system: str
     log_path: Path
+    queue_lock_fd: int
+    started_at: datetime | None = None
+    git_branch: str | None = None
+    git_commit: str | None = None
+    initial_outputs: dict[str, tuple[int, int]] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
+    queue_finished: threading.Event = field(default_factory=threading.Event)
 
 
 _build_records: dict[str, _BuildRecord] = {}
@@ -724,6 +744,57 @@ def _write_json(path: Path, value: dict) -> None:
     temporary.replace(path)
 
 
+def _git_snapshot(project: Path) -> tuple[str | None, str | None, bool]:
+    try:
+        branch = subprocess.run(
+            ["git", "-C", str(project), "branch", "--show-current"],
+            check=False, capture_output=True, text=True, timeout=3,
+        )
+        commit = subprocess.run(
+            ["git", "-C", str(project), "rev-parse", "--short=12", "HEAD"],
+            check=False, capture_output=True, text=True, timeout=3,
+        )
+        if commit.returncode != 0:
+            return None, None, False
+        status = subprocess.run(
+            ["git", "-C", str(project), "status", "--porcelain", "--untracked-files=no"],
+            check=False, capture_output=True, text=True, timeout=3,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None, None, False
+    return (
+        branch.stdout.strip() or None,
+        commit.stdout.strip() or None,
+        status.returncode == 0 and bool(status.stdout.strip()),
+    )
+
+
+def _output_snapshot(directory: Path) -> dict[str, tuple[int, int]]:
+    result = {}
+    if not directory.is_dir():
+        return result
+    try:
+        for path in directory.rglob("*"):
+            if path.is_file():
+                stat = path.stat()
+                result[str(path.relative_to(directory))] = (stat.st_mtime_ns, stat.st_size)
+    except OSError as exc:
+        logger.warning("Could not count build outputs in %s: %s", directory, exc)
+    return result
+
+
+def _changed_output_counts(
+    directory: Path, initial: dict[str, tuple[int, int]],
+) -> tuple[int, int]:
+    current = _output_snapshot(directory)
+    changed = [
+        path for path, signature in current.items()
+        if initial.get(path) != signature
+    ]
+    object_suffixes = (".o", ".obj")
+    return len(changed), sum(path.lower().endswith(object_suffixes) for path in changed)
+
+
 def _project_kits(project: Path, create: bool = True) -> list[KitDefinition]:
     conf = _project_crate(project) / "conf"
     conf.mkdir(parents=True, exist_ok=True)
@@ -820,6 +891,9 @@ def get_project_snapshot() -> ProjectSnapshot:
             except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
                 kits = []
                 configuration_error = f"Could not load project configuration: {exc}"
+        git_branch, git_commit, git_dirty = (
+            _git_snapshot(source) if source_available else (None, None, False)
+        )
         try:
             configuration.mkdir(parents=True, exist_ok=True)
             output.mkdir(parents=True, exist_ok=True)
@@ -838,6 +912,9 @@ def get_project_snapshot() -> ProjectSnapshot:
                 buildable=bool(kits),
                 kits=[kit.name for kit in kits],
                 variants=_available_variants(build_system),
+                git_branch=git_branch,
+                git_commit=git_commit,
+                git_dirty=git_dirty,
                 configuration_error=configuration_error,
             )
         )
@@ -982,6 +1059,7 @@ def _link_compile_commands(project: Path, output: Path) -> bool:
 
 def _run_job(record: _BuildRecord) -> None:
     with record.lock:
+        record.started_at = datetime.now(timezone.utc)
         record.job.status = "running"
         commands = record.job.commands.copy()
 
@@ -998,6 +1076,7 @@ def _run_job(record: _BuildRecord) -> None:
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,
+                pass_fds=(record.queue_lock_fd,),
             ) as process:
                 assert process.stdout is not None
 
@@ -1079,6 +1158,9 @@ def _append_build_history(record: _BuildRecord) -> None:
         tests = _read_test_summary(test_report) if test_report.exists() else None
     if job.finished_at is None:
         raise ValueError("Cannot record a build that has not finished")
+    files_built, objects_built = _changed_output_counts(
+        record.output_directory, record.initial_outputs
+    )
 
     entry = BuildHistoryEntry(
         id=job.id,
@@ -1088,13 +1170,17 @@ def _append_build_history(record: _BuildRecord) -> None:
         run_tests=job.run_tests,
         status=job.status if job.status in {"succeeded", "failed"} else "failed",
         return_code=job.return_code,
-        started_at=job.created_at,
+        started_at=record.started_at or job.created_at,
         finished_at=job.finished_at,
         duration_seconds=max(
-            (job.finished_at - job.created_at).total_seconds(),
+            (job.finished_at - (record.started_at or job.created_at)).total_seconds(),
             0.0,
         ),
         tests=tests,
+        git_branch=record.git_branch,
+        git_commit=record.git_commit,
+        files_built=files_built,
+        objects_built=objects_built,
     )
     history_path = _project_crate(record.project_directory) / "history.json"
     with _history_lock:
@@ -1152,6 +1238,8 @@ def start_project_build(
         target,
     ) if kit_definition else []
     now = datetime.now(timezone.utc)
+    git_branch, git_commit, _ = _git_snapshot(project)
+    queue = get_build_queue(get_crates_root())
     job = BuildJob(
         id=str(uuid.uuid4()),
         project=name,
@@ -1159,12 +1247,12 @@ def start_project_build(
         variant=variant,
         target=target,
         run_tests=run_tests,
-        status="queued" if commands else "failed",
+        status="queued",
         output_directory=str(output),
         commands=commands,
-        return_code=None if commands else 2,
+        return_code=None,
         created_at=now,
-        finished_at=None if commands else now,
+        finished_at=None,
     )
     record = _BuildRecord(
         job=job,
@@ -1172,24 +1260,49 @@ def start_project_build(
         output_directory=output,
         build_system=build_system or "",
         log_path=logs / f"{job.id}.log",
+        queue_lock_fd=queue.lock_fd,
+        git_branch=git_branch,
+        git_commit=git_commit,
+        initial_outputs=_output_snapshot(output),
     )
     _append_log(record, f"Queued {kit}/{variant} build for {name} target {target}.\n")
     with _build_records_lock:
         _build_records[job.id] = record
-    if commands:
-        threading.Thread(
-            target=_run_job,
-            args=(record,),
-            name=f"build-{job.id}",
-            daemon=True,
-        ).start()
-    else:
-        _append_log(record, "No supported build system found.\n")
+    def fail_build(exc: Exception) -> None:
+        with record.lock:
+            record.job.status = "failed"
+            record.job.return_code = 1
+            record.job.finished_at = datetime.now(timezone.utc)
+        _append_log(record, f"Build failed: {exc}\n")
         try:
             _append_build_history(record)
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             _append_log(record, f"Could not save build history: {exc}\n")
-    return job.model_copy(deep=True)
+
+    def run_build() -> Literal["succeeded", "failed"]:
+        if commands:
+            _run_job(record)
+        else:
+            fail_build(ValueError("No supported build system found"))
+        with record.lock:
+            return "succeeded" if record.job.status == "succeeded" else "failed"
+
+    try:
+        queue.submit(
+            QueueEntry(
+                id=job.id, project=name, kind="build",
+                description=f"{kit} / {variant} / {target}",
+                status="queued", submitted_at=now,
+                git_branch=git_branch, git_commit=git_commit,
+            ),
+            run_build, fail_build, record.queue_finished.set,
+        )
+    except (OSError, sqlite3.Error) as exc:
+        fail_build(exc)
+        record.queue_finished.set()
+        raise
+    with record.lock:
+        return job.model_copy(deep=True)
 
 
 def get_project_build_history(name: str) -> BuildHistory | None:
@@ -1245,59 +1358,53 @@ def get_project_build_options(
     targets: list[str] = ["all"]
     error = None
     if build_system == "cmake" and selected_kit and selected_variant:
-        output = (
-            _project_crate(project) / "build" / selected_kit / selected_variant
-        )
-        output.mkdir(parents=True, exist_ok=True)
-        commands = _commands_for(
-            build_system,
-            project,
-            output,
-            selected_definition,
-            selected_variant,
-        ) if selected_definition else []
-        if commands:
-            try:
-                configure = subprocess.run(
-                    commands[0],
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=BUILD_TIMEOUT_SECONDS,
-                )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                configure = None
-                error = str(exc)
-            if configure is not None and configure.returncode == 0:
+        with tempfile.TemporaryDirectory(prefix="buildcrate-targets-") as directory:
+            output = Path(directory)
+            commands = _commands_for(
+                build_system, project, output, selected_definition, selected_variant,
+            ) if selected_definition else []
+            if commands:
                 try:
-                    targets_result = subprocess.run(
-                        ["cmake", "--build", str(output), "--target", "help"],
+                    configure = subprocess.run(
+                        commands[0],
                         check=False,
                         capture_output=True,
                         text=True,
                         timeout=BUILD_TIMEOUT_SECONDS,
                     )
                 except (OSError, subprocess.TimeoutExpired) as exc:
-                    targets_result = None
+                    configure = None
                     error = str(exc)
-                if targets_result is not None:
-                    parsed_targets = [
-                        line.removeprefix("... ").split(maxsplit=1)[0]
-                        for line in targets_result.stdout.splitlines()
-                        if line.startswith("... ")
-                    ]
-                    targets.extend(
-                        target
-                        for target in parsed_targets
-                        if target not in targets
-                        and target
-                        not in {"clean", "depend", "edit_cache", "rebuild_cache"}
-                        and not target.endswith(".o")
-                    )
-                    if targets_result.returncode != 0:
-                        error = targets_result.stderr or "Could not list CMake targets"
-            elif configure is not None:
-                error = configure.stderr or configure.stdout or "CMake configure failed"
+                if configure is not None and configure.returncode == 0:
+                    try:
+                        targets_result = subprocess.run(
+                            ["cmake", "--build", str(output), "--target", "help"],
+                            check=False,
+                            capture_output=True,
+                            text=True,
+                            timeout=BUILD_TIMEOUT_SECONDS,
+                        )
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        targets_result = None
+                        error = str(exc)
+                    if targets_result is not None:
+                        parsed_targets = [
+                            line.removeprefix("... ").split(maxsplit=1)[0]
+                            for line in targets_result.stdout.splitlines()
+                            if line.startswith("... ")
+                        ]
+                        targets.extend(
+                            target
+                            for target in parsed_targets
+                            if target not in targets
+                            and target
+                            not in {"clean", "depend", "edit_cache", "rebuild_cache"}
+                            and not target.endswith(".o")
+                        )
+                        if targets_result.returncode != 0:
+                            error = targets_result.stderr or "Could not list CMake targets"
+                elif configure is not None:
+                    error = configure.stderr or configure.stdout or "CMake configure failed"
     return ProjectBuildOptions(
         kits=kits,
         variants=variants,
@@ -1308,11 +1415,29 @@ def get_project_build_options(
     )
 
 
-def get_output_listing(project_name: str, relative_path: str = "") -> OutputListing | None:
-    project = _resolve_project(project_name)
-    if project is None:
+def _resolve_output_root(project_name: str) -> Path | None:
+    try:
+        _validate_project_name(project_name)
+    except ValueError:
         return None
-    project_output = (_project_crate(project) / "build").resolve()
+
+    projects_root = get_projects_root()
+    project_root = projects_root / project_name
+    legacy_root = projects_root / ".crates" / project_name
+    for candidate in (project_root, legacy_root):
+        if (
+            candidate.is_dir()
+            and not candidate.is_symlink()
+            and candidate.parent in (projects_root, projects_root / ".crates")
+        ):
+            return (_project_crate(candidate / "src") / "build").resolve()
+    return None
+
+
+def get_output_listing(project_name: str, relative_path: str = "") -> OutputListing | None:
+    project_output = _resolve_output_root(project_name)
+    if project_output is None:
+        return None
     requested = (project_output / relative_path).resolve()
     if requested != project_output and project_output not in requested.parents:
         return None
@@ -1331,20 +1456,73 @@ def get_output_listing(project_name: str, relative_path: str = "") -> OutputList
         )
     return OutputListing(
         project=project_name,
-        path=str(requested.relative_to(project_output)),
+        path="" if requested == project_output else str(requested.relative_to(project_output)),
         entries=entries,
     )
 
 
 def get_output_file(project_name: str, relative_path: str) -> Path | None:
-    project = _resolve_project(project_name)
-    if project is None:
+    root = _resolve_output_root(project_name)
+    if root is None:
         return None
-    root = (_project_crate(project) / "build").resolve()
     file = (root / relative_path).resolve()
     if root not in file.parents or not file.is_file():
         return None
     return file
+
+
+def create_output_archive(
+    project_name: str,
+    relative_path: str,
+    archive_path: Path,
+) -> str | None:
+    root = _resolve_output_root(project_name)
+    if root is None:
+        return None
+    directory = (root / relative_path).resolve()
+    if (
+        (directory != root and root not in directory.parents)
+        or not directory.is_dir()
+    ):
+        return None
+
+    archive_name = project_name if directory == root else directory.name
+    with zipfile.ZipFile(
+        archive_path,
+        mode="w",
+        compression=zipfile.ZIP_DEFLATED,
+    ) as archive:
+        archive.write(directory, arcname=archive_name)
+        for current_directory, child_directories, files in os.walk(directory):
+            current = Path(current_directory)
+            child_directories[:] = sorted(
+                name
+                for name in child_directories
+                if not (current / name).is_symlink()
+            )
+            for child_directory in child_directories:
+                child = current / child_directory
+                resolved = child.resolve()
+                if directory in resolved.parents:
+                    archive.write(
+                        child,
+                        arcname=(
+                            Path(archive_name) / child.relative_to(directory)
+                        ).as_posix(),
+                    )
+            for file_name in sorted(files):
+                file = current / file_name
+                if file.is_symlink():
+                    continue
+                resolved = file.resolve()
+                if directory in resolved.parents:
+                    archive.write(
+                        file,
+                        arcname=(
+                            Path(archive_name) / file.relative_to(directory)
+                        ).as_posix(),
+                    )
+    return archive_name
 
 
 def get_build_log(build_id: str, offset: int = 0) -> BuildLog | None:
@@ -1367,6 +1545,9 @@ def get_build_log(build_id: str, offset: int = 0) -> BuildLog | None:
         metadata = json.loads(matches[0].read_text(encoding="utf-8"))
         job = BuildJob.model_validate(metadata["job"])
         log_path = matches[0].with_suffix(".log")
+        if job.status in ("queued", "running"):
+            job.status = "interrupted"
+            job.finished_at = datetime.now(timezone.utc)
 
     if not log_path.exists():
         return None
@@ -1380,7 +1561,7 @@ def get_build_log(build_id: str, offset: int = 0) -> BuildLog | None:
         log=data[safe_offset:].decode("utf-8", errors="replace"),
         offset=safe_offset,
         next_offset=len(data),
-        finished=job.finished_at is not None,
+        finished=job.finished_at is not None and (record is None or record.queue_finished.is_set()),
         return_code=job.return_code,
         tests=tests,
     )

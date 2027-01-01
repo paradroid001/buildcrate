@@ -5,6 +5,11 @@ A collection of build tools and a build dashboard
 
 The [VS Code Buildcrate extension](vscode-buildcrate/) provides project, kit, variant, and build-target selectors, streamed builds, container Run/Debug actions, and separate local host execution from mounted or downloaded build outputs. See its README for development and configuration instructions.
 
+The full and slim container images install Node.js, npm, npx, TypeScript, and
+VSCE, and compile the extension during the image build. The resulting VSIX is
+available from the dashboard **Setup** tab or
+`/dashboard/downloads/buildcrate-tools.vsix`.
+
 The extension runs on the desktop host, including in an attached container.
 After changing its source, run `bash .devcontainer/install-buildcrate-extension.sh`
 on the host and reload the VS Code window. The dev container's automatic
@@ -30,7 +35,13 @@ This devcontainer contains build tools - gcc, cmake, and others, to be used by o
 
 The FastAPI build bridge source is in `buildctrl`. JSON endpoints are under `/api/`, and dashboard pages are under `/dashboard/`.
 
-`GET /api/` returns the current tool snapshot as JSON. `GET /dashboard/` renders the same snapshot as a lightweight Jinja HTML dashboard. The snapshot covers compilation, build, documentation, and runtime-testing tools.
+`GET /api/` returns the current tool snapshot as JSON. `GET /dashboard/` renders the same snapshot as a lightweight Jinja HTML dashboard. The dashboard groups live status, projects, toolchain details, and environment setup into keyboard-accessible tabs. The snapshot covers compilation, build, documentation, and runtime-testing tools.
+
+The project output browser supports file inspection and downloads ZIP archives for the current folder or any listed subfolder. ZIP downloads require browser confirmation to reduce accidental transfers of large output trees. Direct archive downloads use `GET /api/projects/{name}/outputs/zip?path={folder}`.
+
+The dashboard also shows the ten latest completed builds and pipeline runs across projects on a timeline, refreshed every 30 seconds. Point tooltips and collapsible tables provide timing, Git revision, branch, status, and counts of changed output files and compiler objects. Host CPU and memory usage are sampled every 10 seconds from `GET /api/system/resources`; the chart retains up to 10 minutes in the open browser tab and starts over on reload. These are host-wide Linux `/proc` figures, not container-limit usage.
+
+Build and pipeline submissions through the API share a single FIFO queue, with one submission running at a time across all projects and clients. The dashboard refreshes active queue and completed queue timelines every three seconds, with detailed submissions available in collapsible tables; `GET /api/queue` exposes the same data. Queue history is stored under the crates root in `build-queue.sqlite3`. On controller restart, unfinished submissions are marked interrupted rather than automatically rerun. The queue is owned by one controller process per crates root; additional controllers cannot submit work. Child build processes inherit the queue lock, so a replacement controller must wait for surviving children to exit before accepting work. Commands launched independently through SSH or VS Code terminals are not managed by the queue.
 
 Tools and additional installation roots are configured in `buildctrl/tool_catalog.json`. Availability is refreshed on each request, and an alternate catalog can be selected with `BUILDCTRL_TOOL_CATALOG`. Extra colon-separated search directories can be supplied through `BUILDCTRL_TOOL_SEARCH_PATH`.
 
@@ -74,6 +85,13 @@ ssh-keygen -lf /absolute/path/to/storage/.buildcrate-ssh/ssh_host_ed25519_key.pu
 Install **Remote - SSH** and Buildcrate Tools in desktop VS Code. Use
 **Remote-SSH: Connect to Host...** to connect as `buildcrate` on the chosen
 SSH port, then open `/projects/<project>/src` to edit the mounted source.
+For command-line connection, configure an SSH host named `buildcrate` with the
+user and published port, then run:
+
+```sh
+code --remote ssh-remote+buildcrate /projects/example/src
+```
+
 In desktop VS Code settings set `buildcrate.apiUrl` to
 `http://<remote-host>:8000`; HTTP connects directly, without an SSH tunnel.
 Select the Buildcrate project explicitly if automatic matching does not find it.
@@ -119,6 +137,14 @@ the standalone container:
 python3 buildctrl/container_setup.py run --crates-root /absolute/path/to/storage --name buildcrate --x11
 # Or use --wayland, or both flags.
 python3 buildctrl/container_setup.py attach buildcrate --workspace-folder /projects/example --env DISPLAY
+```
+
+For container Run and Debug actions to receive Wayland values, attach using:
+
+```sh
+python3 buildctrl/container_setup.py attach buildcrate \
+  --workspace-folder /projects/example \
+  --env XDG_RUNTIME_DIR --env WAYLAND_DISPLAY
 ```
 
 `--x11` mounts `/tmp/.X11-unix` and, if available, the host's `XAUTHORITY` file

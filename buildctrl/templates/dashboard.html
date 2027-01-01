@@ -7,10 +7,16 @@
   <link rel="stylesheet" href="/static/themes.css?v=2">
   <style>
     body { margin: 0; }
-    main { padding: 2rem; }
+    main { padding: 2rem; max-width: 96rem; margin: 0 auto; }
     header { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
     h1 { margin-bottom: .25rem; }
     button { cursor: pointer; padding: .55rem .8rem; }
+    .dashboard-tabs { display: flex; gap: .35rem; margin: 2rem 0 0; overflow-x: auto; border-bottom: 1px solid var(--border); }
+    .dashboard-tab { border: 0; border-bottom: 3px solid transparent; border-radius: .35rem .35rem 0 0; background: transparent; color: var(--muted); padding: .8rem 1rem; white-space: nowrap; }
+    .dashboard-tab:hover { background: var(--surface); color: var(--text); }
+    .dashboard-tab[aria-selected="true"] { border-bottom-color: var(--accent); color: var(--text); background: var(--surface); }
+    .tab-panel { padding-top: 1.5rem; }
+    .tab-panel > h2:first-child { margin-bottom: 1rem; }
     .system, li, section { border: 1px solid var(--border); border-radius: .5rem; }
     .system { margin: 1.5rem 0; padding: 1rem; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; }
@@ -41,6 +47,41 @@
     .directory-actions { display: flex; justify-content: space-between; gap: .75rem; }
     [hidden] { display: none !important; }
     .danger { color: var(--danger); }
+    .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: 1rem; margin: 1rem 0; }
+    .stats-grid section { min-width: 0; }
+    .resource-chart { width: 100%; height: 12rem; border: 1px solid var(--border); }
+    .resource-chart line { stroke: var(--border); }
+    .resource-chart polyline { fill: none; stroke-width: 2; vector-effect: non-scaling-stroke; }
+    .cpu-line { stroke: var(--accent); }
+    .memory-line { stroke: var(--success); }
+    .stats-muted { color: var(--muted); }
+    .recent-results { list-style: none; padding: 0; display: grid; gap: .5rem; }
+    .recent-results li { border-left-color: var(--success); }
+    .recent-results li.failed { border-left-color: var(--danger); }
+    .recent-results a { color: var(--accent); }
+    .queue-list { list-style: none; padding: 0; display: grid; gap: .5rem; }
+    .queue-list li { border-left-color: var(--accent-soft); }
+    .queue-list li.failed, .queue-list li.interrupted { border-left-color: var(--danger); }
+    .queue-list li.succeeded { border-left-color: var(--success); }
+    .queue-list a { color: var(--accent); }
+    .timeline { display: block; width: 100%; min-height: 11rem; border: 1px solid var(--border); border-radius: .4rem; }
+    .timeline-grid { stroke: var(--border); }
+    .timeline-line { fill: none; stroke: var(--accent); stroke-width: 2; }
+    .timeline-point { stroke: var(--surface); stroke-width: 2; cursor: help; }
+    .timeline-label { fill: var(--muted); font-size: 11px; }
+    .timeline-details { margin-top: .75rem; }
+    .timeline-details summary { cursor: pointer; color: var(--accent); }
+    .table-wrap { overflow-x: auto; margin-top: .75rem; }
+    .timeline-table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+    .timeline-table th, .timeline-table td { padding: .5rem; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
+    .status-succeeded { color: var(--success); }
+    .status-failed, .status-interrupted { color: var(--danger); }
+    .project-git { color: var(--muted); }
+    @media (max-width: 40rem) {
+      main { padding: 1rem; }
+      header { align-items: stretch; flex-direction: column; }
+      .page-actions { flex-wrap: wrap; }
+    }
   </style>
 </head>
 <body>
@@ -75,53 +116,135 @@
       <strong>{{ snapshot.hostname }}</strong>
       <span> / {{ snapshot.platform }} / {{ snapshot.architecture }}</span>
     </div>
-    <h2>Attach VS Code</h2>
-    <div class="system">
-      <p>From the Buildcrate repository on the Docker host, run:</p>
-      <pre class="attach-command"><code>python3 buildctrl/container_setup.py attach buildcrate --workspace-folder /projects/example</code></pre>
-      <p>Replace <code>buildcrate</code> with the running container's name or ID and <code>/projects/example</code> with the directory to open inside it. VS Code, its <code>code</code> command, and the Dev Containers extension are required on the host.</p>
+    <nav class="dashboard-tabs" role="tablist" aria-label="Dashboard sections">
+      <button class="dashboard-tab" id="tab-overview" type="button" role="tab" aria-selected="true" aria-controls="panel-overview" data-tab="overview">Overview</button>
+      <button class="dashboard-tab" id="tab-projects" type="button" role="tab" aria-selected="false" aria-controls="panel-projects" data-tab="projects" tabindex="-1">Projects</button>
+      <button class="dashboard-tab" id="tab-toolchain" type="button" role="tab" aria-selected="false" aria-controls="panel-toolchain" data-tab="toolchain" tabindex="-1">Toolchain</button>
+      <button class="dashboard-tab" id="tab-setup" type="button" role="tab" aria-selected="false" aria-controls="panel-setup" data-tab="setup" tabindex="-1">Setup</button>
+    </nav>
+    <div id="panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-overview">
+      <h2>System overview</h2>
+      <div class="stats-grid">
+        <section>
+          <h2>Host resource usage</h2>
+          <p id="resource-current" aria-live="polite">Waiting for resource samples...</p>
+          <svg class="resource-chart" viewBox="0 0 300 100" preserveAspectRatio="none" role="img" aria-label="Host CPU and memory usage from 0 to 100 percent">
+            <line x1="0" y1="50" x2="300" y2="50"></line>
+            <polyline id="cpu-trend" class="cpu-line"></polyline>
+            <polyline id="memory-trend" class="memory-line"></polyline>
+          </svg>
+          <p class="stats-muted">CPU and memory, 0–100%. Samples every 10 seconds; up to 10 minutes since this page opened. Host totals may differ from container limits.</p>
+          <p id="resource-error" class="danger" role="status"></p>
+        </section>
+        <section>
+          <h2>Recent build results</h2>
+          <p id="results-summary" aria-live="polite">Loading build history...</p>
+          <p id="results-error" class="danger" role="status"></p>
+          <svg id="results-timeline" class="timeline" viewBox="0 0 520 190" role="img"
+               aria-label="Recent build duration timeline"></svg>
+          <details class="timeline-details">
+            <summary>Detailed build results</summary>
+            <div class="table-wrap">
+              <table class="timeline-table">
+                <thead><tr><th>When</th><th>Project</th><th>Run</th><th>Branch / revision</th><th>Built</th><th>Duration</th><th>Status</th></tr></thead>
+                <tbody id="recent-results"></tbody>
+              </table>
+            </div>
+          </details>
+        </section>
+      </div>
+      <h2>Build queue</h2>
+      <div class="stats-grid">
+        <section>
+          <h2>Running and queued</h2>
+          <p id="queue-summary" aria-live="polite">Loading queue...</p>
+          <p id="queue-error" class="danger" role="status"></p>
+          <svg id="queue-active-timeline" class="timeline" viewBox="0 0 520 190" role="img"
+               aria-label="Active build queue timeline"></svg>
+          <details class="timeline-details">
+            <summary>Detailed active queue</summary>
+            <div class="table-wrap">
+              <table class="timeline-table">
+                <thead><tr><th>Submitted</th><th>Project</th><th>Submission</th><th>Branch / revision</th><th>Wait</th><th>Status</th></tr></thead>
+                <tbody id="queue-active"></tbody>
+              </table>
+            </div>
+          </details>
+        </section>
+        <section>
+          <h2>Queue history</h2>
+          <p class="stats-muted">Most recent 50 completed or interrupted submissions.</p>
+          <p id="queue-history-summary">Loading queue history...</p>
+          <svg id="queue-history-timeline" class="timeline" viewBox="0 0 520 190" role="img"
+               aria-label="Completed build queue timeline"></svg>
+          <details class="timeline-details">
+            <summary>Detailed queue history</summary>
+            <div class="table-wrap">
+              <table class="timeline-table">
+                <thead><tr><th>Submitted</th><th>Project</th><th>Submission</th><th>Branch / revision</th><th>Elapsed</th><th>Status</th></tr></thead>
+                <tbody id="queue-history"></tbody>
+              </table>
+            </div>
+          </details>
+        </section>
+      </div>
     </div>
-    <h2>Source mounts</h2>
-    <div class="system">
-      <p>Host paths are validated by the launcher. To apply changes, stop and relaunch the container; this creates a new container using the existing image. A Docker restart alone cannot change bind mounts.</p>
-      <form id="create-mount" class="create-project">
-        <label>Host directory
-          <input name="host" placeholder="/absolute/path/to/source" required>
-        </label>
-        <label>Name
-          <input name="name" pattern="[A-Za-z0-9_.-]+" placeholder="optional">
-        </label>
-        <button type="submit">Add mount</button>
-      </form>
-      <p id="mount-error" class="danger"></p>
-      <ul class="mount-list">
-        {% for mount in mounts %}
-        <li data-mount="{{ mount.name }}">
-          <span><code>{{ mount.host }}</code> &rarr; <code>{{ mount.target }}</code></span>
-          <button type="button" class="remove-mount danger">Remove</button>
-        </li>
-        {% else %}
-        <li>No additional source mounts configured.</li>
-        {% endfor %}
-      </ul>
-    </div>
-    <h2>Projects</h2>
-    <div class="system">
-      Projects root: <code>{{ projects.projects_root }}</code><br>
-      Project links are stored under <code>/projects</code>. Each project has a <code>.crate</code> link to persistent state under <code>/crates</code> and a <code>src</code> link to a source directory under <code>/source</code>.
-      <form id="create-project" class="create-project">
-        <label>Name
-          <input name="name" pattern="[A-Za-z0-9_-][A-Za-z0-9_.-]*" required>
-        </label>
-        <label>Source directory
-          <span class="source-picker">
-            <input id="source-directory" name="source_directory" placeholder="/path/to/source" required>
-            <button id="pick-directory" type="button">Browse</button>
-          </span>
-        </label>
-        <button type="submit">Add project</button>
-      </form>
-      <p id="project-error"></p>
+    <div id="panel-projects" class="tab-panel" role="tabpanel" aria-labelledby="tab-projects" hidden>
+      <h2>Projects</h2>
+      <div class="system">
+        Projects root: <code>{{ projects.projects_root }}</code><br>
+        Project links are stored under <code>/projects</code>. Each project has a <code>.crate</code> link to persistent state under <code>/crates</code> and a <code>src</code> link to a source directory under <code>/source</code>.
+        <form id="create-project" class="create-project">
+          <label>Name
+            <input name="name" pattern="[A-Za-z0-9_-][A-Za-z0-9_.-]*" required>
+          </label>
+          <label>Source directory
+            <span class="source-picker">
+              <input id="source-directory" name="source_directory" placeholder="/path/to/source" required>
+              <button id="pick-directory" type="button">Browse</button>
+            </span>
+          </label>
+          <button type="submit">Add project</button>
+        </form>
+        <p id="project-error"></p>
+      </div>
+      <section>
+        <ul class="tools">
+          {% for project in projects.projects %}
+          <li class="project {{ 'unavailable' if not project.source_available else 'available' }}" data-project="{{ project.name }}">
+            <div class="project-heading">
+              <a class="project-link" href="/dashboard/projects/{{ project.name }}">{{ project.name }}</a>
+              <button type="button" class="remove-project danger">Remove</button>
+            </div>
+            <div>
+              <span class="command">{{ project.build_system or "unknown" }}</span>
+            </div>
+            <p>Source: <code>{{ project.source_target or project.source_directory }}</code></p>
+            {% if project.git_branch or project.git_commit %}
+            <p class="project-git">Git: <code>{{ project.git_branch or "detached HEAD" }}</code>
+              {% if project.git_commit %} @ <code>{{ project.git_commit }}</code>{% endif %}
+              {% if project.git_dirty %}<strong> (modified)</strong>{% endif %}
+            </p>
+            {% endif %}
+            {% if not project.source_available %}
+            <p class="danger"><strong>Source link is broken.</strong> The selected directory is unavailable.</p>
+            <div class="source-picker">
+              <input class="repair-source-directory" placeholder="/path/to/source" aria-label="Replacement source directory for {{ project.name }}">
+              <button type="button" class="pick-repair-source">Browse</button>
+              <button type="button" class="repair-project-source">Update source</button>
+            </div>
+            {% else %}
+            <p><a class="project-link" href="/dashboard/projects/{{ project.name }}">Open project &rarr;</a></p>
+            {% if not project.buildable %}
+            <p>No supported build system found.</p>
+            {% endif %}
+            {% endif %}
+          </li>
+          {% else %}
+          <li>No projects yet. Add one above and select its source directory.</li>
+          {% endfor %}
+        </ul>
+      </section>
     </div>
     <dialog id="directory-picker">
       <h2 id="directory-title">Choose directory</h2>
@@ -136,59 +259,77 @@
         </div>
       </div>
     </dialog>
-    <section>
-      <ul class="tools">
-        {% for project in projects.projects %}
-        <li class="project {{ 'unavailable' if not project.source_available else 'available' }}" data-project="{{ project.name }}">
-          <div class="project-heading">
-            <a class="project-link" href="/dashboard/projects/{{ project.name }}">{{ project.name }}</a>
-            <button type="button" class="remove-project danger">Remove</button>
-          </div>
-          <div>
-            <span class="command">{{ project.build_system or "unknown" }}</span>
-          </div>
-          <p>Source: <code>{{ project.source_target or project.source_directory }}</code></p>
-          {% if not project.source_available %}
-          <p class="danger"><strong>Source link is broken.</strong> The selected directory is unavailable.</p>
-          <div class="source-picker">
-            <input class="repair-source-directory" placeholder="/path/to/source" aria-label="Replacement source directory for {{ project.name }}">
-            <button type="button" class="pick-repair-source">Browse</button>
-            <button type="button" class="repair-project-source">Update source</button>
-          </div>
-          {% else %}
-          <p><a class="project-link" href="/dashboard/projects/{{ project.name }}">Open project &rarr;</a></p>
-          {% if not project.buildable %}
-          <p>No supported build system found.</p>
-          {% endif %}
-          {% endif %}
-        </li>
-        {% else %}
-        <li>No projects yet. Add one above and select its source directory.</li>
+    <div id="panel-toolchain" class="tab-panel" role="tabpanel" aria-labelledby="tab-toolchain" hidden>
+      <h2>Toolchain</h2>
+      <div class="grid">
+        {% for category, tools in snapshot.tools %}
+        <section>
+          <h2>{{ category | replace("_", " ") | title }}</h2>
+          <ul class="tools">
+            {% for tool in tools %}
+            <li class="{{ 'available' if tool.available else 'unavailable' }}">
+              <div>
+                <strong>{{ tool.name }}</strong>
+                <span class="command">{{ tool.command }}</span>
+              </div>
+              <p>{{ tool.version or tool.error or "Not available" }}</p>
+              {% if tool.path %}<code>{{ tool.path }}</code>{% endif %}
+            </li>
+            {% endfor %}
+          </ul>
+        </section>
         {% endfor %}
-      </ul>
-    </section>
-    <h2>Toolchain</h2>
-    <div class="grid">
-      {% for category, tools in snapshot.tools %}
-      <section>
-        <h2>{{ category | replace("_", " ") | title }}</h2>
-        <ul class="tools">
-          {% for tool in tools %}
-          <li class="{{ 'available' if tool.available else 'unavailable' }}">
-            <div>
-              <strong>{{ tool.name }}</strong>
-              <span class="command">{{ tool.command }}</span>
-            </div>
-            <p>{{ tool.version or tool.error or "Not available" }}</p>
-            {% if tool.path %}<code>{{ tool.path }}</code>{% endif %}
+      </div>
+    </div>
+    <div id="panel-setup" class="tab-panel" role="tabpanel" aria-labelledby="tab-setup" hidden>
+      <h2>Install Buildcrate Tools</h2>
+      <div class="system">
+        <p>The VSIX is compiled while this container image is built.</p>
+        <p><a class="browse" href="/dashboard/downloads/buildcrate-tools.vsix" download>Download Buildcrate Tools for VS Code</a></p>
+        <p>Install it from the Extensions view in desktop VS Code using <strong>Install from VSIX...</strong>, then reload the window.</p>
+      </div>
+      <h2>Attach VS Code</h2>
+      <div class="system">
+        <p>From the Buildcrate repository on the Docker host, run:</p>
+        <pre class="attach-command"><code>python3 buildctrl/container_setup.py attach buildcrate --workspace-folder /projects/example</code></pre>
+        <p>Replace <code>buildcrate</code> with the running container's name or ID and <code>/projects/example</code> with the directory to open inside it. VS Code, its <code>code</code> command, and the Dev Containers extension are required on the host.</p>
+        <p>For X11 forwarding, create the container with <code>--x11</code>, then pass <code>--env DISPLAY</code> and, when present, <code>--env XAUTHORITY</code> to <code>attach</code>. For Wayland, create it with <code>--wayland</code> and attach with <code>--env XDG_RUNTIME_DIR --env WAYLAND_DISPLAY</code>.</p>
+      </div>
+      <h2>Connect VS Code over SSH</h2>
+      <div class="system">
+        <p>Enable SSH while creating the container with a public authorized-keys file:</p>
+        <pre class="attach-command"><code>python3 buildctrl/container_setup.py run --crates-root /absolute/path/to/storage --name buildcrate --image buildcrate-slim --ssh-authorized-keys /absolute/path/to/authorized_keys</code></pre>
+        <p>Define that host in your SSH configuration (the default published port is <code>2222</code>), then connect with <code>code --remote ssh-remote+buildcrate /projects/example/src</code>.</p>
+      </div>
+      <h2>Source mounts</h2>
+      <div class="system">
+        <p>Host paths are validated by the launcher. To apply changes, stop and relaunch the container; this creates a new container using the existing image. A Docker restart alone cannot change bind mounts.</p>
+        <form id="create-mount" class="create-project">
+          <label>Host directory
+            <input name="host" placeholder="/absolute/path/to/source" required>
+          </label>
+          <label>Name
+            <input name="name" pattern="[A-Za-z0-9_.-]+" placeholder="optional">
+          </label>
+          <button type="submit">Add mount</button>
+        </form>
+        <p id="mount-error" class="danger"></p>
+        <ul class="mount-list">
+          {% for mount in mounts %}
+          <li data-mount="{{ mount.name }}">
+            <span><code>{{ mount.host }}</code> &rarr; <code>{{ mount.target }}</code></span>
+            <button type="button" class="remove-mount danger">Remove</button>
           </li>
+          {% else %}
+          <li>No additional source mounts configured.</li>
           {% endfor %}
         </ul>
-      </section>
-      {% endfor %}
+      </div>
     </div>
   </main>
   <script src="/static/themes.js?v=2"></script>
+  <script src="/static/dashboard-stats.js"></script>
+  <script src="/static/dashboard-tabs.js"></script>
   <script>
     document.querySelector("#refresh").addEventListener("click", () => window.location.reload());
     const projectError = document.querySelector("#project-error");

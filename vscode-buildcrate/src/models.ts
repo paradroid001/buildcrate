@@ -10,6 +10,9 @@ export interface ProjectStatus {
   kits: string[];
   variants: string[];
   configuration_error: string | null;
+  git_branch: string | null;
+  git_commit: string | null;
+  git_dirty: boolean;
 }
 
 export interface ProjectSnapshot {
@@ -34,7 +37,7 @@ export interface BuildRequest {
   run_tests: boolean;
 }
 
-export type BuildStatus = "queued" | "running" | "succeeded" | "failed";
+export type BuildStatus = "queued" | "running" | "succeeded" | "failed" | "interrupted";
 
 export interface BuildJob {
   id: string;

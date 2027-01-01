@@ -46,7 +46,11 @@ export async function prepareLocalOutput(
 
   const temporary = await mkdtemp(path.join(os.tmpdir(), "buildcrate-local-"));
   try {
-    const queue = [selection];
+    const selectedRelativeParts = selectedPath.slice(selection.length + 1).split("/");
+    const downloadRoot = selectedRelativeParts.length > 1
+      ? `${selection}/${selectedRelativeParts[0]}`
+      : selection;
+    const queue = [downloadRoot];
     while (queue.length) {
       const current = queue.shift();
       if (!current) {

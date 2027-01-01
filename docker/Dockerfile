@@ -1,3 +1,15 @@
+FROM node:22-bookworm-slim AS extension
+
+WORKDIR /opt/vscode-buildcrate
+
+COPY ./vscode-buildcrate/package.json ./vscode-buildcrate/package-lock.json ./
+RUN npm ci && npm install --global typescript@7.1.2 @vscode/vsce@4
+
+COPY ./vscode-buildcrate/ ./
+RUN npm run compile \
+    && vsce package --out /opt/buildcrate-tools.vsix
+
+
 #FROM phusion/baseimage:resolute
 FROM ubuntu:jammy-20260509
 
@@ -102,6 +114,9 @@ ENV BUILDCTRL_FASTAPI_MODE=dev \
 
 # Copy and install dependencies first to leverage Docker layer caching
 COPY --chown=${BUILD_USER}:${BUILD_USER} ./buildctrl/ /buildctrl/
+COPY --from=extension /usr/local/bin/ /usr/local/bin/
+COPY --from=extension /usr/local/lib/node_modules/ /usr/local/lib/node_modules/
+COPY --from=extension /opt/buildcrate-tools.vsix /buildctrl/static/buildcrate-tools.vsix
 COPY --chmod=755 ./docker/entrypoint.sh /usr/local/bin/buildcrate-entrypoint
 COPY --chmod=644 ./docker/sshd_config /etc/ssh/buildcrate_sshd_config
 COPY --chmod=644 ./docker/buildcrate-profile.sh /etc/profile.d/buildcrate.sh

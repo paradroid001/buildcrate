@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -17,10 +18,11 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .build_queue import QueueEntry, get_build_queue
 from .projects import (
     BuildHistoryEntry, BuildRequest, KitDefinition, TestSummary, _available_kits, _available_variants, _build_system,
-    _commands_for, _ctest_command, _follow_up_command, _project_crate,
-    _read_test_summary, _resolve_project, _write_json,
+    _changed_output_counts, _commands_for, _ctest_command, _follow_up_command, _git_snapshot, _output_snapshot, _project_crate,
+    _read_test_summary, _resolve_project, _write_json, get_crates_root,
 )
 
 logger = logging.getLogger(__name__)
@@ -105,8 +107,13 @@ class PipelineRun(BaseModel):
     status: Literal["queued", "running", "succeeded", "failed", "interrupted"]
     stages: list[PipelineStage]
     created_at: datetime
+    started_at: datetime | None = None
     finished_at: datetime | None = None
     error: str | None = None
+    git_branch: str | None = None
+    git_commit: str | None = None
+    files_built: int | None = None
+    objects_built: int | None = None
 
 
 class PipelineRequest(BaseModel):
@@ -131,8 +138,12 @@ class _ProgressReader:
 class _RunRecord:
     run: PipelineRun
     directory: Path
+    queue_lock_fd: int
     lock: threading.Lock = field(default_factory=threading.Lock)
+    queue_finished: threading.Event = field(default_factory=threading.Event)
     progress_readers: dict[int, _ProgressReader] = field(default_factory=dict)
+    output_directory: Path | None = None
+    initial_outputs: dict[str, tuple[int, int]] = field(default_factory=dict)
 
 
 _runs: dict[str, _RunRecord] = {}
@@ -332,6 +343,7 @@ def _execute(
         if kit.cxx_compiler:
             env["BUILDCRATE_CXX_COMPILER"] = kit.cxx_compiler
     with record.lock:
+        record.run.started_at = datetime.now(timezone.utc)
         record.run.status = "running"
         _save(record)
     for index, stage in enumerate(definition.stages):
@@ -367,6 +379,7 @@ def _execute(
                     process = subprocess.Popen(
                         command, cwd=project, env=stage_env,
                         stdout=log, stderr=subprocess.STDOUT,
+                        pass_fds=(record.queue_lock_fd,),
                     )
                     return_code = process.wait()
                     if report_path is not None:
@@ -404,6 +417,10 @@ def _execute(
         if record.run.status != "failed":
             record.run.status = "succeeded"
         record.run.finished_at = datetime.now(timezone.utc)
+        if record.output_directory is not None:
+            record.run.files_built, record.run.objects_built = _changed_output_counts(
+                record.output_directory, record.initial_outputs
+            )
         _save(record)
 
 
@@ -415,20 +432,25 @@ def _run_pipeline(
         _execute(record, definition, project, kit, variant)
     except OSError as exc:
         logger.exception("Pipeline %s failed", record.run.id)
-        with record.lock:
-            for stage in record.run.stages:
-                if stage.status == "running":
-                    stage.status = "failed"
-                    stage.error = str(exc)
-                elif stage.status == "pending":
-                    stage.status = "skipped"
-            record.run.status = "failed"
-            record.run.finished_at = datetime.now(timezone.utc)
-            record.run.error = str(exc)
-            try:
-                _save(record)
-            except OSError:
-                logger.exception("Could not save pipeline %s failure", record.run.id)
+        _fail_pipeline(record, exc)
+
+
+def _fail_pipeline(record: _RunRecord, exc: Exception) -> None:
+    with record.lock:
+        for stage in record.run.stages:
+            if stage.status == "running":
+                stage.status = "failed"
+                stage.error = str(exc)
+            elif stage.status == "pending":
+                stage.status = "skipped"
+        record.run.status = "failed"
+        record.run.finished_at = datetime.now(timezone.utc)
+        record.run.error = str(exc)
+        if record.output_directory is not None:
+            record.run.files_built, record.run.objects_built = _changed_output_counts(
+                record.output_directory, record.initial_outputs
+            )
+        _save(record)
 
 
 def start_pipeline(
@@ -449,33 +471,54 @@ def start_pipeline(
             raise ValueError("Invalid or unavailable kit")
         if variant not in _available_variants(build_system):
             raise ValueError("Invalid variant")
+    git_branch, git_commit, _ = _git_snapshot(project)
     run = PipelineRun(
         id=str(uuid.uuid4()), project=name, pipeline=pipeline, status="queued",
         kit=kit, variant=variant,
         stages=[PipelineStage(name=stage.name, status="pending") for stage in definition.stages],
         created_at=datetime.now(timezone.utc),
+        git_branch=git_branch, git_commit=git_commit,
     )
     directory = _project_crate(project) / "logs" / "pipelines" / run.id
+    queue = get_build_queue(get_crates_root())
     directory.mkdir(parents=True)
-    record = _RunRecord(run=run, directory=directory)
+    output_directory = _project_crate(project) / "build"
+    if kit and variant:
+        output_directory /= kit
+        output_directory /= variant
+    record = _RunRecord(
+        run=run, directory=directory, queue_lock_fd=queue.lock_fd,
+        output_directory=output_directory,
+        initial_outputs=_output_snapshot(output_directory) if output_directory else {},
+    )
     _save(record)
     with _runs_lock:
         _runs[run.id] = record
-    try:
-        threading.Thread(
-            target=_run_pipeline, args=(record, definition, project, selected_kit, variant), daemon=True,
-        ).start()
-    except RuntimeError as exc:
+    def run_pipeline() -> Literal["succeeded", "failed"]:
+        _run_pipeline(record, definition, project, selected_kit, variant)
         with record.lock:
-            run.status = "failed"
-            run.error = f"Could not start pipeline worker: {exc}"
-            run.finished_at = datetime.now(timezone.utc)
-            for stage in run.stages:
-                stage.status = "skipped"
-            _save(record)
-        raise OSError(run.error) from exc
+            return "succeeded" if run.status == "succeeded" else "failed"
+
+    try:
+        queue.submit(
+            QueueEntry(
+                id=run.id, project=name, kind="pipeline", description=pipeline,
+                status="queued", submitted_at=run.created_at,
+                git_branch=git_branch, git_commit=git_commit,
+            ),
+            run_pipeline, lambda exc: _fail_pipeline(record, exc), record.queue_finished.set,
+        )
+    except (OSError, sqlite3.Error) as exc:
+        _fail_pipeline(record, exc)
+        record.queue_finished.set()
+        raise
     with record.lock:
-        return run.model_copy(deep=True)
+        result = run.model_copy(deep=True)
+        if not record.queue_finished.is_set():
+            result.finished_at = None
+            if result.status in ("succeeded", "failed"):
+                result.status = "running"
+        return result
 
 
 def get_pipeline_run(name: str, run_id: str) -> PipelineRun:
@@ -495,7 +538,12 @@ def get_pipeline_run(name: str, run_id: str) -> PipelineRun:
                     changed = _update_progress(record, index) or changed
             if changed:
                 _save(record)
-            return record.run.model_copy(deep=True)
+            result = record.run.model_copy(deep=True)
+            if not record.queue_finished.is_set():
+                result.finished_at = None
+                if result.status in ("succeeded", "failed"):
+                    result.status = "running"
+            return result
     path = _project_crate(project) / "logs" / "pipelines" / run_id / "run.json"
     if not path.is_file():
         raise FileNotFoundError("Pipeline run not found")
@@ -538,9 +586,13 @@ def pipeline_build_history(name: str) -> list[BuildHistoryEntry]:
             target=f"Pipeline: {run.pipeline}", run_tests=tests is not None,
             status=run.status,
             return_code=failed_stage.return_code if failed_stage else (0 if run.status == "succeeded" else None),
-            started_at=run.created_at, finished_at=run.finished_at,
-            duration_seconds=max((run.finished_at - run.created_at).total_seconds(), 0.0),
+            started_at=run.started_at or run.created_at, finished_at=run.finished_at,
+            duration_seconds=max((run.finished_at - (run.started_at or run.created_at)).total_seconds(), 0.0),
             tests=tests,
+            git_branch=run.git_branch,
+            git_commit=run.git_commit,
+            files_built=run.files_built,
+            objects_built=run.objects_built,
         ))
     return entries
 

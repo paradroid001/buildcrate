@@ -20,6 +20,9 @@ const project = (name: string, sourceTarget: string | null): ProjectStatus => ({
   kits: ["linux"],
   variants: ["Debug"],
   configuration_error: null,
+  git_branch: "main",
+  git_commit: "abcdef123456",
+  git_dirty: false,
 });
 
 test("matches a project by normalized workspace path", () => {

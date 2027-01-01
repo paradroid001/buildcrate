@@ -99,6 +99,8 @@
     .chart-legend-swatch { width: .75rem; height: .75rem; border-radius: 50%; }
     .history-summary { color: var(--muted); }
     .history-table-wrap { overflow-x: auto; margin-top: 1rem; }
+    .history-details { margin-top: 1rem; }
+    .history-details summary { cursor: pointer; color: var(--accent); }
     .history-table { width: 100%; border-collapse: collapse; font-size: .9rem; }
     .history-table th, .history-table td { padding: .55rem; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
     .history-status { font-weight: 700; }
@@ -199,6 +201,12 @@
       <p>Configuration: <code>{{ project.configuration_directory }}</code></p>
       <p>Source: <code>{{ project.source_target or project.source_directory }}</code></p>
       <p>Output: <code>{{ project.output_directory }}</code></p>
+      {% if project.git_branch or project.git_commit %}
+      <p>Git: <code>{{ project.git_branch or "detached HEAD" }}</code>
+        {% if project.git_commit %} @ <code>{{ project.git_commit }}</code>{% endif %}
+        {% if project.git_dirty %}<strong> (modified)</strong>{% endif %}
+      </p>
+      {% endif %}
       {% if not project.source_available %}
       <p class="error"><strong>Source link is broken.</strong> Return to the <a href="/dashboard/">projects page</a> to select a replacement directory.</p>
       {% else %}
@@ -405,21 +413,26 @@
           <div class="chart-legend tests-legend" aria-label="Test pass rate kit legend"></div>
         </div>
       </div>
-      <div class="history-table-wrap">
-        <table class="history-table">
-          <thead>
-            <tr>
-              <th>When</th>
-              <th>Kit</th>
-              <th>Variant / target or pipeline</th>
-              <th>Duration</th>
-              <th>Tests</th>
-              <th>Status</th>
-            </tr>
-          </thead>
-          <tbody class="history-rows"></tbody>
-        </table>
-      </div>
+      <details class="history-details">
+        <summary>Detailed build history</summary>
+        <div class="history-table-wrap">
+          <table class="history-table">
+            <thead>
+              <tr>
+                <th>When</th>
+                <th>Kit</th>
+                <th>Variant / target or pipeline</th>
+                <th>Branch / revision</th>
+                <th>Files / objects built</th>
+                <th>Duration</th>
+                <th>Tests</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody class="history-rows"></tbody>
+          </table>
+        </div>
+      </details>
     </section>
   </main>
   <script src="/static/themes.js?v=2"></script>
@@ -547,7 +560,7 @@
         const title = svgElement("title");
         title.textContent = `${point.label} — ${point.kit} — ` +
           `${new Date(point.finished_at).toLocaleString()}: ${formatter(point.value)}; ` +
-          `${point.statusLabel}`;
+          `${point.statusLabel}${point.detail ? `; ${point.detail}` : ""}`;
         circle.setAttribute("aria-label", title.textContent);
         circle.append(title);
         if (point.status === "failed") {
@@ -622,7 +635,9 @@
           kit: build.kit,
           label: build.kind === "pipeline" ? `Pipeline: ${build.pipeline}` : `Build: ${build.variant} / ${build.target}`,
           statusLabel: `Run ${build.status}`,
-          finished_at: build.finished_at
+          finished_at: build.finished_at,
+          detail: `${build.git_branch || "detached HEAD"}${build.git_commit ? ` @ ${build.git_commit}` : ""}; ` +
+            `${build.files_built == null ? "file count unavailable" : `${build.files_built} files, ${build.objects_built || 0} objects`}`
         })),
         (value) => `${value.toFixed(value < 10 ? 1 : 0)}s`
       );
@@ -638,7 +653,8 @@
           kit: build.kit,
           label: build.kind === "pipeline" ? `Pipeline: ${build.pipeline}` : `Build: ${build.variant} / ${build.target}`,
           statusLabel: `Tests ${build.tests.failed ? "failed" : "succeeded"}; run ${build.status}`,
-          finished_at: build.finished_at
+          finished_at: build.finished_at,
+          detail: `${build.git_branch || "detached HEAD"}${build.git_commit ? ` @ ${build.git_commit}` : ""}`
         })),
         (value) => `${Math.round(value)}%`
       );
@@ -650,6 +666,12 @@
           new Date(build.finished_at).toLocaleString(),
           build.kit,
           `${build.variant} / ${build.target}`,
+          build.git_branch || build.git_commit
+            ? `${build.git_branch || "detached"}${build.git_commit ? ` @ ${build.git_commit}` : ""}`
+            : "—",
+          build.files_built == null
+            ? "—"
+            : `${build.files_built} / ${build.objects_built || 0}`,
           `${build.duration_seconds.toFixed(2)}s`,
           build.tests
             ? `${build.tests.passed}/${build.tests.total}`

@@ -11,6 +11,8 @@
     a { color: var(--accent); }
     header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
     li { padding: .45rem 0; font-family: ui-monospace, monospace; }
+    .zip-download { font-family: system-ui, sans-serif; margin-left: .75rem; font-size: .9rem; }
+    .current-download { margin-top: 0; }
   </style>
 </head>
 <body>
@@ -37,6 +39,14 @@
       </label>
     </header>
     <p><code>/crates/{{ project }}/build/{{ path }}</code></p>
+    {% if archive_available %}
+    <p class="current-download">
+      <a class="zip-download"
+         data-zip-download
+         data-folder="{{ path if path else project }}"
+         href="/api/projects/{{ project }}/outputs/zip?path={{ path|urlencode }}">Download this folder as ZIP</a>
+    </p>
+    {% endif %}
     <ul>
       {% if path %}
       <li><a href="?path={{ path.rsplit('/', 1)[0] if '/' in path else '' }}">..</a></li>
@@ -45,6 +55,10 @@
       <li>
         {% if entry.directory %}
         <a href="?path={{ entry.path }}">{{ entry.name }}/</a>
+        <a class="zip-download"
+           data-zip-download
+           data-folder="{{ entry.name }}"
+           href="/api/projects/{{ project }}/outputs/zip?path={{ entry.path|urlencode }}">Download ZIP</a>
         {% else %}
         {{ entry.name }} ({{ entry.size }} bytes)
         {% endif %}
@@ -55,5 +69,15 @@
     </ul>
   </main>
   <script src="/static/themes.js?v=2"></script>
+  <script>
+    document.querySelectorAll("[data-zip-download]").forEach((link) => {
+      link.addEventListener("click", (event) => {
+        const folder = link.dataset.folder;
+        if (!window.confirm(`Download "${folder}" as a ZIP file?\n\nLarge folders may take time and use significant disk space and bandwidth.`)) {
+          event.preventDefault();
+        }
+      });
+    });
+  </script>
 </body>
 </html>

@@ -3,6 +3,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from html.parser import HTMLParser
 from pathlib import Path
@@ -12,7 +13,9 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from .main import app
+from .build_queue import get_build_queue
 from .pipelines import _runs, _runs_lock, save_pipeline, PipelineDefinition
+from .projects import get_crates_root
 
 
 class PipelineTests(TestCase):
@@ -33,6 +36,86 @@ class PipelineTests(TestCase):
 
     def write_pipeline(self, name: str, stages: list[dict]) -> None:
         (self.config / f"{name}.json").write_text(json.dumps({"stages": stages}))
+
+    def test_builds_and_pipelines_share_fifo_queue(self) -> None:
+        order = self.source / "order.txt"
+        release = self.source / "release"
+        (self.source / "Makefile").write_text("all:\n\t@echo build >> order.txt\n")
+        self.write_pipeline("hold", [{
+            "name": "hold",
+            "command": [sys.executable, "-c",
+                        "import pathlib,sys,time; "
+                        "p=pathlib.Path(sys.argv[1]); "
+                        "open(sys.argv[2], 'a').write('first-start\\n'); "
+                        "\nwhile not p.exists(): time.sleep(0.02)\n"
+                        "open(sys.argv[2], 'a').write('first-end\\n')",
+                        str(release), str(order)],
+        }])
+        self.write_pipeline("last", [{
+            "name": "last", "command": [
+                sys.executable, "-c",
+                "import sys; open(sys.argv[1], 'a').write('last\\n')", str(order),
+            ],
+        }])
+        kit = self.client.get("/api/projects").json()["projects"][0]["kits"][0]
+        other_client = TestClient(app)
+        first = self.client.post(f"{self.base}/pipeline-runs", json={"pipeline": "hold"})
+        self.assertEqual(first.status_code, 202, first.text)
+        try:
+            self.wait_for(lambda: order.exists())
+            build = other_client.post(
+                f"{self.base}/build",
+                json={"kit": kit, "variant": "Debug", "target": "all"},
+            )
+            last = other_client.post(f"{self.base}/pipeline-runs", json={"pipeline": "last"})
+            self.assertEqual(build.status_code, 202, build.text)
+            self.assertEqual(last.status_code, 202, last.text)
+            ids = [first.json()["id"], build.json()["id"], last.json()["id"]]
+            queue = self.client.get("/api/queue").json()
+            self.assertEqual([entry["id"] for entry in queue], ids)
+            self.assertEqual([entry["status"] for entry in queue], ["running", "queued", "queued"])
+            self.assertEqual(self.client.get(f"/api/logs/{ids[1]}").json()["status"], "queued")
+            self.assertEqual(self.client.get(f"{self.base}/pipeline-runs/{ids[2]}").json()["status"], "queued")
+            self.assertEqual(order.read_text().splitlines(), ["first-start"])
+        finally:
+            release.touch()
+        self.wait_for(lambda: (
+            entries if (entries := self.client.get("/api/queue").json())
+            and all(entry["status"] == "succeeded" for entry in entries) else None
+        ))
+        self.assertEqual(order.read_text().splitlines(), ["first-start", "first-end", "build", "last"])
+        history = self.client.get("/api/queue").json()
+        self.assertEqual([entry["id"] for entry in history], list(reversed(ids)))
+        self.assertTrue(all(entry["started_at"] and entry["finished_at"] for entry in history))
+
+    def test_pipeline_remains_active_until_queue_history_is_saved(self) -> None:
+        self.write_pipeline("quick", [{
+            "name": "quick", "command": [sys.executable, "-c", "pass"],
+        }])
+        queue = get_build_queue(get_crates_root())
+        original_update = queue._update
+        saving = threading.Event()
+        release = threading.Event()
+
+        def delayed_update(job_id, status, error=None):
+            if status == "succeeded":
+                saving.set()
+                release.wait(5)
+            original_update(job_id, status, error)
+
+        with patch.object(queue, "_update", side_effect=delayed_update):
+            run = self.client.post(f"{self.base}/pipeline-runs", json={"pipeline": "quick"}).json()
+            try:
+                self.assertTrue(saving.wait(5))
+                current = self.client.get(f"{self.base}/pipeline-runs/{run['id']}").json()
+                self.assertEqual(current["status"], "running")
+                self.assertIsNone(current["finished_at"])
+            finally:
+                release.set()
+            completed = self.wait_for(lambda: (
+                current if (current := self.client.get(f"{self.base}/pipeline-runs/{run['id']}").json())["finished_at"] else None
+            ))
+        self.assertEqual(completed["status"], "succeeded")
 
     def wait_for(self, predicate):
         for _ in range(200):

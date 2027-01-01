@@ -1,6 +1,13 @@
+from pathlib import Path
+import sqlite3
+import tempfile
+
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
+from starlette.background import BackgroundTask
 
+from .build_queue import QueueEntry, get_build_queue
 from .pipelines import (
     PipelineDefinition,
     PipelineRequest,
@@ -32,6 +39,7 @@ from .projects import (
     ProjectSnapshot,
     UpdateProjectSourceRequest,
     create_project,
+    create_output_archive,
     get_directory_listing,
     get_build_log,
     get_output_listing,
@@ -41,6 +49,7 @@ from .projects import (
     get_project_build_options,
     get_project_build_history,
     get_project_snapshot,
+    get_crates_root,
     remove_project,
     remove_mount,
     start_project_build,
@@ -50,6 +59,48 @@ from .tooling import ToolSnapshot, get_tool_snapshot
 
 
 router = APIRouter(prefix="/api", tags=["api"])
+
+
+@router.get("/queue", response_model=list[QueueEntry])
+def read_build_queue() -> list[QueueEntry]:
+    try:
+        return get_build_queue(get_crates_root()).entries()
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(status_code=503, detail=f"Build queue unavailable: {exc}") from exc
+
+
+class SystemResources(BaseModel):
+    cpu_total: int
+    cpu_idle: int
+    memory_total_bytes: int
+    memory_available_bytes: int
+
+
+@router.get("/system/resources", response_model=SystemResources)
+def read_system_resources() -> SystemResources:
+    try:
+        cpu = Path("/proc/stat").read_text().splitlines()[0].split()
+        if cpu[0] != "cpu" or len(cpu) < 5:
+            raise ValueError("Invalid CPU statistics")
+        # Guest time is already included in user and nice.
+        times = [int(value) for value in cpu[1:9]]
+        memory = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            fields = line.split()
+            if fields and fields[0] in ("MemTotal:", "MemAvailable:"):
+                memory[fields[0]] = int(fields[1]) * 1024
+        total = memory["MemTotal:"]
+        available = memory["MemAvailable:"]
+        if total <= 0 or not 0 <= available <= total:
+            raise ValueError("Invalid memory statistics")
+        return SystemResources(
+            cpu_total=sum(times),
+            cpu_idle=times[3] + (times[4] if len(times) > 4 else 0),
+            memory_total_bytes=total,
+            memory_available_bytes=available,
+        )
+    except (OSError, ValueError, IndexError, KeyError) as exc:
+        raise HTTPException(status_code=503, detail=f"System resources unavailable: {exc}") from exc
 
 
 @router.get("/", response_model=ToolSnapshot)
@@ -131,8 +182,10 @@ def create_pipeline_run(name: str, request: PipelineRequest) -> PipelineRun:
         return start_pipeline(name, request.pipeline, request.kit, request.variant)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except (OSError, ValueError) as exc:
+    except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.get("/projects/{name}/pipeline-runs/{run_id}", response_model=PipelineRun)
@@ -253,13 +306,16 @@ def create_project_build(name: str, request: BuildRequest) -> BuildJob:
         raise HTTPException(status_code=400, detail="Requested variant is not available")
     if request.target not in options.targets:
         raise HTTPException(status_code=400, detail="Requested target is not available")
-    job = start_project_build(
-        name,
-        request.kit,
-        request.variant,
-        request.target,
-        request.run_tests,
-    )
+    try:
+        job = start_project_build(
+            name,
+            request.kit,
+            request.variant,
+            request.target,
+            request.run_tests,
+        )
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     if job is None:
         raise HTTPException(status_code=404, detail="Project not found")
     return job
@@ -317,3 +373,35 @@ def read_project_output_file(name: str, path: str) -> FileResponse:
         media_type="application/octet-stream",
         headers={"X-Buildcrate-Mode": str(file.stat().st_mode & 0o777)},
     )
+
+
+@router.get("/projects/{name}/outputs/zip", response_class=FileResponse)
+def read_project_output_archive(name: str, path: str = "") -> FileResponse:
+    with tempfile.NamedTemporaryFile(
+        prefix="buildcrate-output-",
+        suffix=".zip",
+        delete=False,
+    ) as temporary:
+        archive_path = Path(temporary.name)
+    try:
+        archive_name = create_output_archive(name, path, archive_path)
+        if archive_name is None:
+            archive_path.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=404,
+                detail="Output directory not found",
+            )
+        return FileResponse(
+            archive_path,
+            media_type="application/zip",
+            filename=f"{archive_name}.zip",
+            background=BackgroundTask(archive_path.unlink, missing_ok=True),
+        )
+    except HTTPException:
+        raise
+    except OSError as exc:
+        archive_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=503,
+            detail=f"Could not create output archive: {exc}",
+        ) from exc

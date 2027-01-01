@@ -1,7 +1,10 @@
+import io
 import json
 import os
+import subprocess
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
@@ -200,6 +203,54 @@ class BuildctrlEndpointsTests(TestCase):
         self.assertIn("Rose Light", response.text)
         self.assertIn("Paper", response.text)
 
+    def test_dashboard_separates_content_into_accessible_tabs(self) -> None:
+        response = self.client.get("/dashboard/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('role="tablist"', response.text)
+        for name in ("overview", "projects", "toolchain", "setup"):
+            self.assertIn(f'id="tab-{name}"', response.text)
+            self.assertIn(f'id="panel-{name}"', response.text)
+            self.assertIn(f'aria-controls="panel-{name}"', response.text)
+        self.assertIn('src="/static/dashboard-tabs.js"', response.text)
+        self.assertEqual(
+            self.client.get("/static/dashboard-tabs.js").status_code,
+            200,
+        )
+
+    def test_dashboard_includes_system_overview(self) -> None:
+        response = self.client.get("/dashboard/")
+
+        self.assertIn("Host resource usage", response.text)
+        self.assertIn("Recent build results", response.text)
+        self.assertIn('/static/dashboard-stats.js', response.text)
+
+    def test_system_resources_reports_cpu_counters_and_memory_bytes(self) -> None:
+        def read_proc(path):
+            if path == Path("/proc/stat"):
+                return "cpu 100 20 30 400 50 6 7 8 9 10\n"
+            if path == Path("/proc/meminfo"):
+                return "MemTotal: 1000 kB\nMemAvailable: 250 kB\n"
+            raise AssertionError(path)
+
+        with patch.object(Path, "read_text", read_proc):
+            response = self.client.get("/api/system/resources")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {
+            "cpu_total": 621,
+            "cpu_idle": 450,
+            "memory_total_bytes": 1024000,
+            "memory_available_bytes": 256000,
+        })
+
+    def test_system_resources_surfaces_unavailable_statistics(self) -> None:
+        with patch.object(Path, "read_text", side_effect=OSError("unavailable")):
+            response = self.client.get("/api/system/resources")
+
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("unavailable", response.json()["detail"])
+
     def test_dashboard_shows_host_attach_command(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             with patch.dict(os.environ, {
@@ -216,6 +267,42 @@ class BuildctrlEndpointsTests(TestCase):
         )
         self.assertIn("Docker host", response.text)
         self.assertIn("Dev Containers extension", response.text)
+        self.assertIn(
+            'href="/dashboard/downloads/buildcrate-tools.vsix"',
+            response.text,
+        )
+        self.assertIn("--env XDG_RUNTIME_DIR --env WAYLAND_DISPLAY", response.text)
+        self.assertIn("--ssh-authorized-keys", response.text)
+
+    def test_dashboard_downloads_built_vscode_extension(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vsix = Path(directory) / "buildcrate-tools.vsix"
+            vsix.write_bytes(b"PK\x03\x04buildcrate")
+
+            with patch("buildctrl.dashboard.VSIX_PATH", vsix):
+                response = self.client.get(
+                    "/dashboard/downloads/buildcrate-tools.vsix"
+                )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b"PK\x03\x04buildcrate")
+        self.assertIn(
+            "attachment; filename=\"buildcrate-tools.vsix\"",
+            response.headers["content-disposition"],
+        )
+
+    def test_dashboard_reports_missing_vscode_extension_build(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            with patch(
+                "buildctrl.dashboard.VSIX_PATH",
+                Path(directory) / "missing.vsix",
+            ):
+                response = self.client.get(
+                    "/dashboard/downloads/buildcrate-tools.vsix"
+                )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertIn("not available", response.json()["detail"])
 
     def test_theme_assets_are_served(self) -> None:
         css = self.client.get("/static/themes.css")
@@ -321,6 +408,16 @@ class BuildctrlEndpointsTests(TestCase):
             (project / "main.cpp").write_text(
                 "int main() { return 0; }\n"
             )
+            subprocess.run(["git", "init"], cwd=project, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "symbolic-ref", "HEAD", "refs/heads/timeline"],
+                cwd=project, check=True, capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-c", "user.name=Buildcrate", "-c", "user.email=buildcrate@example.invalid",
+                 "commit", "--allow-empty", "-m", "Initial"],
+                cwd=project, check=True, capture_output=True,
+            )
 
             with patch.dict(
                 os.environ,
@@ -334,6 +431,8 @@ class BuildctrlEndpointsTests(TestCase):
                 invalid_job = start_project_build("../sample", "linux", "Debug")
 
             self.assertEqual(snapshot.projects[0].name, "sample")
+            self.assertEqual(snapshot.projects[0].git_branch, "timeline")
+            self.assertIsNotNone(snapshot.projects[0].git_commit)
             self.assertRegex(kit, r"^linux-gcc-\d")
             self.assertIsNotNone(job)
             assert job is not None
@@ -366,6 +465,14 @@ class BuildctrlEndpointsTests(TestCase):
                 (crate / "logs" / f"{job.id}.log").is_file()
             )
             self.assertTrue((crate / "history.json").is_file())
+            with patch.dict(os.environ, {"BUILDCRATE_PROJECTS_ROOT": str(root)}):
+                history_response = self.client.get("/api/projects/sample/history")
+            self.assertEqual(history_response.status_code, 200, history_response.text)
+            history = history_response.json()["builds"]
+            self.assertEqual(history[0]["git_branch"], "timeline")
+            self.assertIsNotNone(history[0]["git_commit"])
+            self.assertGreater(history[0]["files_built"], 0)
+            self.assertGreater(history[0]["objects_built"], 0)
             self.assertIsNone(invalid_job)
 
     def test_compile_commands_link_updates_and_preserves_existing_files(self) -> None:
@@ -583,6 +690,9 @@ class BuildctrlEndpointsTests(TestCase):
                 response = self.client.get(
                     "/api/projects/options/options",
                     params={"kit": kit, "variant": "Debug"},
+                )
+                self.assertFalse(
+                    (root / ".crates" / "options" / "crate" / "build" / kit / "Debug" / "CMakeCache.txt").exists()
                 )
                 invalid_target = self.client.post(
                     "/api/projects/options/build",
@@ -842,3 +952,84 @@ class BuildctrlEndpointsTests(TestCase):
             self.assertEqual(escape.status_code, 404)
             self.assertEqual(traversal.status_code, 404)
             self.assertEqual(directory_response.status_code, 404)
+
+    def test_output_archive_downloads_a_folder_and_ignores_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "example"
+            crate = root / ".crates" / "example"
+            build = crate / "build"
+            output = build / "linux" / "Debug"
+            output.mkdir(parents=True)
+            project.mkdir()
+            (project / ".crate").symlink_to(crate, target_is_directory=True)
+            (output / "example").write_bytes(b"binary output")
+            (output / "assets").mkdir()
+            (output / "assets" / "empty.txt").write_bytes(b"")
+            secret = root / "outside"
+            secret.write_text("outside")
+            (output / "escape").symlink_to(secret)
+            (output / "linked-directory").symlink_to(root, target_is_directory=True)
+
+            with patch.dict(os.environ, {"BUILDCRATE_PROJECTS_ROOT": str(root)}):
+                response = self.client.get(
+                    "/api/projects/example/outputs/zip",
+                    params={"path": "linux/Debug"},
+                )
+                root_archive = self.client.get(
+                    "/api/projects/example/outputs/zip",
+                )
+                traversal = self.client.get(
+                    "/api/projects/example/outputs/zip",
+                    params={"path": "../../../../outside"},
+                )
+                file_path = self.client.get(
+                    "/api/projects/example/outputs/zip",
+                    params={"path": "linux/Debug/example"},
+                )
+
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["content-type"], "application/zip")
+            self.assertIn(
+                'filename="Debug.zip"',
+                response.headers["content-disposition"],
+            )
+            with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+                self.assertEqual(
+                    set(archive.namelist()),
+                    {"Debug/", "Debug/assets/", "Debug/assets/empty.txt", "Debug/example"},
+                )
+                self.assertEqual(archive.read("Debug/example"), b"binary output")
+            self.assertEqual(root_archive.status_code, 200)
+            self.assertIn(
+                'filename="example.zip"',
+                root_archive.headers["content-disposition"],
+            )
+            with zipfile.ZipFile(io.BytesIO(root_archive.content)) as archive:
+                self.assertIn("example/linux/Debug/example", archive.namelist())
+                self.assertNotIn("example/linux/Debug/escape", archive.namelist())
+            self.assertEqual(traversal.status_code, 404)
+            self.assertEqual(file_path.status_code, 404)
+
+    def test_output_browser_guards_folder_archive_downloads(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            build = root / ".crates" / "example" / "crate" / "build"
+            (build / "linux").mkdir(parents=True)
+            with patch.dict(os.environ, {"BUILDCRATE_PROJECTS_ROOT": str(root)}):
+                response = self.client.get(
+                    "/dashboard/projects/example/outputs",
+                )
+
+            self.assertEqual(response.status_code, 200)
+            self.assertIn('href="/api/projects/example/outputs/zip?path="', response.text)
+            self.assertIn(
+                'href="/api/projects/example/outputs/zip?path=linux"',
+                response.text,
+            )
+            self.assertEqual(response.text.count('class="zip-download"'), 2)
+            self.assertIn("window.confirm", response.text)
+            self.assertIn(
+                "Large folders may take time and use significant disk space and bandwidth.",
+                response.text,
+            )

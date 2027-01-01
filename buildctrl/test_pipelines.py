@@ -26,7 +26,8 @@ class PipelineTests(TestCase):
         self.source = self.root / "example" / "src"
         self.source.mkdir(parents=True)
         self.crate = self.root / "example" / "crate"
-        self.config = self.crate / "conf" / "pipelines"
+        self.crate.mkdir(parents=True)
+        self.config = self.source / ".crates" / "pipelines"
         self.config.mkdir(parents=True)
         environment = patch.dict(os.environ, {"BUILDCRATE_PROJECTS_ROOT": str(self.root)})
         environment.start()
@@ -36,6 +37,45 @@ class PipelineTests(TestCase):
 
     def write_pipeline(self, name: str, stages: list[dict]) -> None:
         (self.config / f"{name}.json").write_text(json.dumps({"stages": stages}))
+
+    def test_legacy_configuration_is_migrated_without_overwriting(self) -> None:
+        legacy = self.crate / "conf"
+        (legacy / "pipelines").mkdir(parents=True)
+        kits = '{"kits": [{"name": "custom"}]}'
+        definition = {"stages": [{"name": "Check", "command": ["echo", "ok"]}]}
+        (legacy / "kits.json").write_text(kits)
+        (legacy / "pipelines" / "ci.json").write_text(json.dumps(definition))
+
+        response = self.client.get(f"{self.base}/pipelines")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), ["ci"])
+        self.assertEqual((self.crate / "kits.json").read_text(), kits)
+        self.assertEqual(json.loads((self.config / "ci.json").read_text()), definition)
+        self.assertTrue((self.crate / "pipelines").is_symlink())
+        self.assertEqual((self.crate / "pipelines").resolve(), self.config)
+        self.assertFalse(legacy.exists())
+
+    def test_legacy_migration_conflict_preserves_both_files(self) -> None:
+        legacy = self.crate / "conf" / "pipelines"
+        legacy.mkdir(parents=True)
+        (legacy / "ci.json").write_text("old")
+        (self.config / "ci.json").write_text("new")
+        response = self.client.get(f"{self.base}/pipelines")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("migration destination", response.json()["detail"])
+        self.assertEqual((legacy / "ci.json").read_text(), "old")
+        self.assertEqual((self.config / "ci.json").read_text(), "new")
+
+    def test_legacy_kit_conflict_preserves_both_catalogs(self) -> None:
+        legacy = self.crate / "conf"
+        legacy.mkdir()
+        (legacy / "kits.json").write_text("old")
+        (self.crate / "kits.json").write_text("new")
+        response = self.client.get(f"{self.base}/pipelines")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("Both old and new kit catalogs exist", response.json()["detail"])
+        self.assertEqual((legacy / "kits.json").read_text(), "old")
+        self.assertEqual((self.crate / "kits.json").read_text(), "new")
 
     def test_builds_and_pipelines_share_fifo_queue(self) -> None:
         order = self.source / "order.txt"
@@ -131,7 +171,7 @@ class PipelineTests(TestCase):
         self.assertNotIn('class="pipeline-variant"', page)
 
         (self.source / "CMakeLists.txt").touch()
-        (self.crate / "conf" / "kits.json").write_text(json.dumps({
+        (self.crate / "kits.json").write_text(json.dumps({
             "kits": [{"name": "custom-GCC", "c_compiler": sys.executable}]
         }))
         page = self.client.get("/dashboard/projects/example").text
@@ -176,7 +216,7 @@ class PipelineTests(TestCase):
 
     def test_pipeline_suggestions_reuse_selected_cmake_kit_and_target(self) -> None:
         (self.source / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.25)\n")
-        (self.crate / "conf" / "kits.json").write_text(json.dumps({
+        (self.crate / "kits.json").write_text(json.dumps({
             "kits": [{
                 "name": "emscripten",
                 "cmake_system_name": "Emscripten",
@@ -346,6 +386,7 @@ class PipelineTests(TestCase):
         self.assertEqual(response.status_code, 201, response.text)
         self.assertEqual(self.client.get(url).json(), initial)
         self.assertEqual(json.loads((self.config / "ci.json").read_text()), initial)
+        self.assertEqual((self.crate / "pipelines").resolve(), self.config)
         self.assertEqual(self.client.post(url, json=initial).status_code, 409)
 
         updated = {"stages": [
@@ -477,7 +518,7 @@ class PipelineTests(TestCase):
 
     def test_pipeline_variables_use_selected_kit_and_run_paths(self) -> None:
         (self.source / "CMakeLists.txt").touch()
-        (self.crate / "conf" / "kits.json").write_text(json.dumps({
+        (self.crate / "kits.json").write_text(json.dumps({
             "kits": [{"name": "custom", "c_compiler": sys.executable, "cxx_compiler": sys.executable}]
         }))
         script = (
@@ -571,7 +612,7 @@ class PipelineTests(TestCase):
         self.assertIn("BUILDCRATE_C_COMPILER is unavailable", run["stages"][0]["error"])
         self.assertIn("BUILDCRATE_C_COMPILER is unavailable", self.client.get(f"{url}/stages/0/log").json()["log"])
         (self.source / "CMakeLists.txt").touch()
-        (self.crate / "conf" / "kits.json").write_text(json.dumps({"kits": [{"name": "no-compiler"}]}))
+        (self.crate / "kits.json").write_text(json.dumps({"kits": [{"name": "no-compiler"}]}))
         response = self.client.post(f"{self.base}/pipeline-runs", json={
             "pipeline": "variables", "kit": "no-compiler", "variant": "Debug",
         })

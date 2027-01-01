@@ -208,7 +208,7 @@ cd /workspaces/buildcrate
 python3 -c 'from buildctrl.projects import restore_projects; restore_projects()'
 ```
 
-`GET /api/projects` lists managed projects and their available kits and variants. Kit-to-compiler mappings are stored in `/crates/<project>/conf/kits.json` and recreated from detected defaults when absent. Automatically generated kit names include the detected compiler name and version. `GET /api/projects/<project>/options?kit=<kit>&variant=<variant>` configures the kit and variant and returns available CMake targets. `POST /api/projects/<project>/build` starts a background build with a kit, variant, and target. Build artifacts are stored under `/crates/<project>/build/<kit>/<variant>`, logs under `/crates/<project>/logs`, and build history under `/crates/<project>/history.json`. Poll `GET /api/logs/<job>?offset=<bytes>` for incremental output and completion status.
+`GET /api/projects` lists managed projects and their available kits and variants. Kit-to-compiler mappings are stored in `/crates/<project>/kits.json` and recreated from detected defaults when absent. Automatically generated kit names include the detected compiler name and version. `GET /api/projects/<project>/options?kit=<kit>&variant=<variant>` configures the kit and variant and returns available CMake targets. `POST /api/projects/<project>/build` starts a background build with a kit, variant, and target. Build artifacts are stored under `/crates/<project>/build/<kit>/<variant>`, logs under `/crates/<project>/logs`, and build history under `/crates/<project>/history.json`. Poll `GET /api/logs/<job>?offset=<bytes>` for incremental output and completion status.
 
 When a build directory contains `compile_commands.json`, Buildcrate links it from
 the project's source directory. Later builds update the symlink; an existing
@@ -228,7 +228,13 @@ generated from the normal build commands for the selected kit, variant, and buil
 target. For CMake projects these include configure, build-target, and CTest stages.
 Inserted suggestions remain editable like any other stage.
 
-Definitions are stored as JSON files in `/crates/<project>/conf/pipelines/`.
+Definitions are stored as JSON files in `.crates/pipelines/` in the project
+source, linked from `/crates/<project>/pipelines/`. Existing definitions and
+kit catalogs in the old `conf` directory are migrated when the project is
+accessed. Conflicting destination files are reported and never overwritten.
+The source directory must be writable. Changing a project's source switches the
+link to the new source's pipeline directory; definitions remain in their
+respective source directories.
 They can also be edited directly; the filename without `.json` is its name in
 the **Pipelines** dropdown. For example, `ci.json`:
 

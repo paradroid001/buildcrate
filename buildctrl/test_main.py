@@ -397,7 +397,7 @@ class BuildctrlEndpointsTests(TestCase):
             project = project_root / "src"
             project.mkdir(parents=True)
             crate = project_root / "crate"
-            (crate / "conf").mkdir(parents=True)
+            crate.mkdir(parents=True)
             (crate / "build").mkdir()
             (project / "CMakeLists.txt").write_text(
                 "cmake_minimum_required(VERSION 3.25)\n"
@@ -458,9 +458,9 @@ class BuildctrlEndpointsTests(TestCase):
             )
             self.assertEqual(
                 snapshot.projects[0].configuration_directory,
-                str(crate / "conf"),
+                str(crate),
             )
-            self.assertTrue((crate / "conf" / "kits.json").is_file())
+            self.assertTrue((crate / "kits.json").is_file())
             self.assertTrue(
                 (crate / "logs" / f"{job.id}.log").is_file()
             )
@@ -727,7 +727,7 @@ class BuildctrlEndpointsTests(TestCase):
             ):
                 first = get_project_snapshot()
                 catalog_path = (
-                    root / ".crates" / "custom" / "crate" / "conf" / "kits.json"
+                    root / ".crates" / "custom" / "crate" / "kits.json"
                 )
                 catalog = json.loads(catalog_path.read_text())
                 catalog["kits"] = [{
@@ -780,8 +780,12 @@ class BuildctrlEndpointsTests(TestCase):
                     storage_root.resolve(),
                 )
                 self.assertTrue(storage_root.is_dir())
-                for name in ("conf", "build", "logs"):
+                for name in ("build", "logs"):
                     self.assertTrue((storage_root / name).is_dir())
+                self.assertTrue((storage_root / "kits.json").is_file())
+                self.assertTrue((storage_root / "pipelines").is_symlink())
+                self.assertEqual((storage_root / "pipelines").resolve(), source / ".crates" / "pipelines")
+                self.assertFalse((storage_root / "conf").exists())
                 self.assertTrue((storage_root / "history.json").is_file())
                 config = json.loads(
                     (root / ".crates" / "buildcrate_config.json").read_text(
@@ -865,6 +869,9 @@ class BuildctrlEndpointsTests(TestCase):
                     },
                 )
                 self.assertEqual(created.status_code, 201)
+                (original_source / ".crates" / "pipelines" / "old.json").write_text("old")
+                (replacement_source / ".crates" / "pipelines").mkdir(parents=True)
+                (replacement_source / ".crates" / "pipelines" / "new.json").write_text("new")
                 original_source.rename(root / "missing-source")
 
                 broken = self.client.get("/api/projects").json()["projects"][0]
@@ -901,6 +908,38 @@ class BuildctrlEndpointsTests(TestCase):
                 str(replacement_source.resolve()),
             )
             self.assertTrue(repaired.json()["buildable"])
+            self.assertEqual(
+                (root / ".crates" / "repair-me" / "pipelines").resolve(),
+                replacement_source / ".crates" / "pipelines",
+            )
+            self.assertEqual((root / "missing-source" / ".crates" / "pipelines" / "old.json").read_text(), "old")
+            self.assertEqual((root / ".crates" / "repair-me" / "pipelines" / "new.json").read_text(), "new")
+
+    def test_source_change_with_pipeline_conflict_keeps_existing_links(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            replacement = root / "replacement"
+            source.mkdir()
+            (replacement / ".crates").mkdir(parents=True)
+            (replacement / ".crates" / "pipelines").write_text("not a directory")
+            with patch.dict(os.environ, {"BUILDCRATE_PROJECTS_ROOT": str(root)}):
+                created = self.client.post(
+                    "/api/projects",
+                    json={"name": "example", "source_directory": str(source)},
+                )
+                self.assertEqual(created.status_code, 201)
+                response = self.client.patch(
+                    "/api/projects/example/source",
+                    json={"source_directory": str(replacement)},
+                )
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual((root / "example" / "src").resolve(), source)
+            self.assertEqual(
+                (root / ".crates" / "example" / "pipelines").resolve(),
+                source / ".crates" / "pipelines",
+            )
+            self.assertFalse(list((root / "example").glob(".src-*")))
 
     def test_directory_listing_endpoint_returns_child_directories(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -22,7 +22,7 @@ from .build_queue import QueueEntry, get_build_queue
 from .projects import (
     BuildHistoryEntry, BuildRequest, KitDefinition, TestSummary, _available_kits, _available_variants, _build_system,
     _changed_output_counts, _commands_for, _ctest_command, _follow_up_command, _git_snapshot, _output_snapshot, _project_crate,
-    _read_test_summary, _resolve_project, _write_json, get_crates_root,
+    _read_test_summary, _resolve_project, _write_json, get_crates_root, _initialize_project_layout,
 )
 
 logger = logging.getLogger(__name__)
@@ -154,17 +154,18 @@ def _project(name: str) -> Path:
     project = _resolve_project(name)
     if project is None:
         raise FileNotFoundError("Project not found or source is unavailable")
+    _initialize_project_layout(project)
     return project
 
 
 def _pipeline_path(project: Path, name: str) -> Path:
     if not name.strip() or "\0" in name or name.startswith(".") or Path(name).name != name or "/" in name:
         raise ValueError("Invalid pipeline name")
-    return _project_crate(project) / "conf" / "pipelines" / f"{name}.json"
+    return _project_crate(project) / "pipelines" / f"{name}.json"
 
 
 def list_pipelines(name: str) -> list[str]:
-    directory = _project_crate(_project(name)) / "conf" / "pipelines"
+    directory = _project_crate(_project(name)) / "pipelines"
     if not directory.exists():
         return []
     return sorted(

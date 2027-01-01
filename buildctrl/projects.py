@@ -196,6 +196,7 @@ class _BuildRecord:
 _build_records: dict[str, _BuildRecord] = {}
 _build_records_lock = threading.Lock()
 _project_management_lock = threading.Lock()
+_project_layout_lock = threading.RLock()
 _history_lock = threading.Lock()
 _compile_commands_lock = threading.Lock()
 
@@ -373,6 +374,53 @@ def _project_crate(project: Path) -> Path:
     return project_root / "crate"
 
 
+def _initialize_project_layout(project: Path, *, relink: bool = False) -> None:
+    crate = _project_crate(project)
+    target = project.resolve() / ".crates" / "pipelines"
+    link = crate / "pipelines"
+    conf = crate / "conf"
+    old_kits = conf / "kits.json"
+    kits = crate / "kits.json"
+    old_pipelines = conf / "pipelines"
+
+    with _project_layout_lock:
+        crate.mkdir(parents=True, exist_ok=True)
+        has_old_kits = old_kits.exists() or old_kits.is_symlink()
+        has_old_pipelines = old_pipelines.exists() or old_pipelines.is_symlink()
+        if has_old_kits and (kits.exists() or kits.is_symlink()):
+            raise ValueError(f"Both old and new kit catalogs exist: {old_kits}, {kits}")
+        if link.is_symlink():
+            if link.resolve() != target and not relink:
+                raise ValueError(f"Project pipeline link points to a different target: {link}")
+        elif link.exists():
+            raise ValueError(f"Project pipeline path already exists and is not a symlink: {link}")
+        if has_old_pipelines:
+            if old_pipelines.is_symlink() or not old_pipelines.is_dir():
+                raise ValueError(f"Legacy pipeline path is not a directory: {old_pipelines}")
+            for entry in old_pipelines.iterdir():
+                if (target / entry.name).exists() or (target / entry.name).is_symlink():
+                    raise ValueError(f"Pipeline already exists at migration destination: {target / entry.name}")
+
+        target.mkdir(parents=True, exist_ok=True)
+        if has_old_kits:
+            shutil.move(str(old_kits), str(kits))
+        if has_old_pipelines:
+            for entry in old_pipelines.iterdir():
+                shutil.move(str(entry), str(target / entry.name))
+            old_pipelines.rmdir()
+        if conf.is_dir() and not any(conf.iterdir()):
+            conf.rmdir()
+        if link.is_symlink() and link.resolve() != target:
+            temporary = crate / f".pipelines-{uuid.uuid4().hex}"
+            try:
+                temporary.symlink_to(target, target_is_directory=True)
+                temporary.replace(link)
+            finally:
+                temporary.unlink(missing_ok=True)
+        elif not link.is_symlink():
+            link.symlink_to(target, target_is_directory=True)
+
+
 def get_directory_listing(path: str = "/") -> DirectoryListing:
     directory = Path(path).expanduser().resolve()
     if not directory.is_dir():
@@ -525,14 +573,13 @@ def create_project(
         src = project_root / "src"
         storage_link = project_root / ".crate"
         crate = storage_root
-        conf = crate / "conf"
         output = crate / "build"
         logs = crate / "logs"
         try:
             crate.mkdir(parents=True)
             storage_link.symlink_to(crate, target_is_directory=True)
             src.symlink_to(source, target_is_directory=True)
-            conf.mkdir(parents=True)
+            _initialize_project_layout(src)
             output.mkdir()
             logs.mkdir()
             (crate / "history.json").write_text(
@@ -556,7 +603,7 @@ def create_project(
 
         return ProjectStatus(
             name=name,
-            configuration_directory=str(conf),
+            configuration_directory=str(crate),
             source_directory=str(src),
             source_target=str(source),
             source_available=True,
@@ -627,9 +674,10 @@ def update_project_source(name: str, source_directory: str) -> ProjectStatus:
     with _project_management_lock:
         try:
             temporary_link.symlink_to(source, target_is_directory=True)
+            _initialize_project_layout(temporary_link, relink=True)
             temporary_link.replace(source_link)
             _update_project_config(name, source)
-        except OSError:
+        except (OSError, ValueError):
             if temporary_link.is_symlink():
                 temporary_link.unlink()
             raise
@@ -796,9 +844,8 @@ def _changed_output_counts(
 
 
 def _project_kits(project: Path, create: bool = True) -> list[KitDefinition]:
-    conf = _project_crate(project) / "conf"
-    conf.mkdir(parents=True, exist_ok=True)
-    kit_path = conf / "kits.json"
+    _initialize_project_layout(project)
+    kit_path = _project_crate(project) / "kits.json"
     if not kit_path.exists():
         if not create:
             return []
@@ -872,7 +919,7 @@ def get_project_snapshot() -> ProjectSnapshot:
             else str(source.resolve())
         )
         crate = _project_crate(source)
-        configuration = crate / "conf"
+        configuration = crate
         output = crate / "build"
         build_system = _build_system(source) if source_available else None
         if not source_available:
